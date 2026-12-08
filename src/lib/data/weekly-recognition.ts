@@ -156,17 +156,21 @@ export function hasVerifiedOfficeAttendance(
 
 type RecognitionLeave = ApprovedLeaveDates & { policyType?: string | null };
 
-/** Maternity is an absence for recognition, even if an imported row was marked half-day. */
-export function recognitionHasMaternityLeave(leave: readonly RecognitionLeave[], date: string) {
-  return leave.some((row) => {
-    const type = row.policySnapshot?.type ?? row.policyType ?? row.policySnapshot?.name;
-    return (
-      /^maternity(?:\s+leave)?$/i.test(type?.trim() ?? "") && approvedLeaveFraction([row], date) > 0
-    );
-  });
+function recognitionLeaveType(leave: RecognitionLeave) {
+  const type = leave.policySnapshot?.type ?? leave.policyType ?? leave.policySnapshot?.name;
+  return typeof type === "string" ? type.trim() : "";
 }
 
-/** Use the organisation's scheduled hours, not clock time or the leave balance deduction. */
+/** Maternity is an absence for recognition, even if an imported row was marked half-day. */
+export function recognitionHasMaternityLeave(leave: readonly RecognitionLeave[], date: string) {
+  return leave.some(
+    (row) =>
+      /^maternity(?:\s+leave)?$/i.test(recognitionLeaveType(row)) &&
+      approvedLeaveFraction([row], date) > 0,
+  );
+}
+
+/** Only paid annual leave earns scheduled-hour recognition. Other leave is never ranked. */
 export function recognitionPaidLeaveMs(input: {
   date: string;
   through: string;
@@ -199,7 +203,9 @@ export function recognitionPaidLeaveMs(input: {
       : snapshot?.isPaid === false || snapshot?.type === "Unpaid"
         ? covered
         : 0;
-    paid += covered - unpaidFraction;
+    if (/^annual(?:\s+leave)?$/i.test(recognitionLeaveType(leave))) {
+      paid += covered - unpaidFraction;
+    }
     unpaid += unpaidFraction;
   }
   return Math.round(

@@ -327,7 +327,7 @@ export function AttendanceLeaderboard() {
               <span className="font-semibold">You · #{result.own.rank}</span>
               {result.own.paidLeaveDurationMs && (
                 <span className="text-xs text-muted-foreground">
-                  Includes {formatRecognitionDuration(result.own.paidLeaveDurationMs)} paid leave
+                  Includes {formatRecognitionDuration(result.own.paidLeaveDurationMs)} annual leave
                 </span>
               )}
               <span className="ml-auto font-semibold tabular-nums">
@@ -339,7 +339,7 @@ export function AttendanceLeaderboard() {
             <p className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-xl border border-primary/20 bg-card px-3 py-2 text-sm">
               <span className="font-semibold">You · Not ranked</span>
               <span className="ml-auto tabular-nums">
-                {formatRecognitionDuration(result.ownUnranked.durationMs)} paid leave
+                {formatRecognitionDuration(result.ownUnranked.durationMs)} annual leave
               </span>
             </p>
           )}
@@ -360,7 +360,7 @@ export function AttendanceLeaderboard() {
                     <LeaderboardName entry={entry} />
                     {canManage && (
                       <span className="tabular-nums">
-                        {formatRecognitionDuration(entry.durationMs)} paid leave
+                        {formatRecognitionDuration(entry.durationMs)} annual leave
                       </span>
                     )}
                   </li>

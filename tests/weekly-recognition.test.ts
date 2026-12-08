@@ -127,7 +127,7 @@ test("the weekly ranking omits the previous week and Friday or Saturday hours", 
   assert.equal(result.own?.minutes, 512);
 });
 
-test("paid leave counts only for approved scheduled days, without holiday or double credit", () => {
+test("annual leave counts only for approved scheduled days, without holiday or double credit", () => {
   const leave = {
     startDate: "2026-11-29",
     endDate: "2026-12-05",
@@ -144,6 +144,23 @@ test("paid leave counts only for approved scheduled days, without holiday or dou
   };
   assert.equal(recognitionPaidLeaveMs({ ...settings, leave: [leave] }), ms(540));
   assert.equal(recognitionPaidLeaveMs({ ...settings, leave: [leave, leave] }), ms(540));
+  for (const type of ["Sick", "Maternity", "Emergency", "Other", "Unpaid", "Remote"]) {
+    assert.equal(
+      recognitionPaidLeaveMs({
+        ...settings,
+        leave: [{ ...leave, policySnapshot: { type, isPaid: true } }],
+      }),
+      0,
+      type,
+    );
+  }
+  assert.equal(
+    recognitionPaidLeaveMs({
+      ...settings,
+      leave: [{ ...leave, policySnapshot: null, policyType: "Annual" }],
+    }),
+    ms(540),
+  );
   assert.equal(
     recognitionPaidLeaveMs({
       ...settings,
