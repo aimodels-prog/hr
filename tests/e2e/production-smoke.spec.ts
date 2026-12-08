@@ -535,7 +535,8 @@ test("attendance leaderboard counts office and visits, hides away staff, and res
     await expect(board.getByText(/year to date/)).toBeVisible();
     await signInAs(page, layla.work_email, layla.legal_name, "/staff");
     await expect(page.getByTestId("personal-weekly-award")).toContainText("Over 40h");
-    await expect(page.getByTestId("personal-weekly-award")).toContainText("41h 39m last week");
+    // Five 08:00–16:20 shifts total exactly 2,500 minutes.
+    await expect(page.getByTestId("personal-weekly-award")).toContainText("41h 40m last week");
     await signInAs(page, "yusuf.balushi@via-int.com", "Yusuf Al Balushi", "/staff");
     await page.getByRole("button", { name: "Leaderboard settings" }).click();
     dialog = page.getByRole("dialog", { name: "Leaderboard settings" });
