@@ -386,7 +386,7 @@ test(
       assert.equal(cv.requirementSnapshot?.name, "Updated CV");
       await assert.rejects(
         decideEmployeeDocumentInDatabase(organisationId, documentId, "verify", undefined, actor),
-        /Only the assigned independent reviewer or HR can review this document/,
+        /Only HR can verify or decline an employee document/,
       );
       await decideEmployeeDocumentInDatabase(
         organisationId,

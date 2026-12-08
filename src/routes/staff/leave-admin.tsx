@@ -1,5 +1,6 @@
 import { createFileRoute, useLocation } from "@tanstack/react-router";
 import { LeaveApprovalHistory } from "@/components/leave/leave-approval-history";
+import { TeamLeaveCalendar } from "@/components/leave/team-leave-calendar";
 import {
   leaveDisplayReason,
   leaveDisplayType,
@@ -7,6 +8,7 @@ import {
   newestLeaveFirst,
 } from "@/lib/data/leave-presentation";
 import { SettingsService } from "@/lib/data/settings-service";
+import { usePublicHolidays } from "@/components/attendance/use-public-holidays";
 import { leaveDecisionSummary, leaveRequestStatusLabel } from "@/lib/data/leave-decision-display";
 import { employeeSearch, useEmployeeFilter } from "@/components/employees/employee-filter";
 import { useEffect, useState, useMemo } from "react";
@@ -41,7 +43,8 @@ import { getMasterDataRepository } from "@/lib/data/master-data";
 import type { MasterRecord } from "@/lib/data/types";
 import { RequirePermission, useCurrentUser } from "@/lib/auth";
 import { Calendar as CalendarIcon, List, RotateCw } from "lucide-react";
-import { startOfMonth, endOfMonth, eachDayOfInterval, format, parseISO, isSameDay } from "date-fns";
+import { format, parseISO } from "date-fns";
+import { organisationDate } from "@/lib/data/approved-leave";
 import { toast } from "sonner";
 import { ExportMenu } from "@/components/ui/export-menu";
 import { downloadCsvExport, type ExportFormat } from "@/lib/data/excel-export";
@@ -77,6 +80,7 @@ function LeaveAdminContent() {
   const location = useLocation();
   const employeeFilter = useEmployeeFilter();
   const currentUser = useCurrentUser();
+  const { data: holidayCalendar = [] } = usePublicHolidays();
   const leaveService = useMemo(() => new LeaveService(), []);
   const empService = useMemo(() => new EmployeeService(), []);
 
@@ -92,7 +96,8 @@ function LeaveAdminContent() {
     .filter((employee) => employeeFilter.matchesEmployee(employee.id));
   const departments = getMasterDataRepository("departments").list() as MasterRecord[];
   const policies = leaveService.getPolicies();
-  const timeZone = new SettingsService().getAppSettingsSync().timezone;
+  const appSettings = new SettingsService().getAppSettingsSync();
+  const timeZone = appSettings.timezone;
 
   const allRequests = useMemo(
     () => leaveService.getAllRequests(currentUser.getActorContext()).sort(newestLeaveFirst),
@@ -117,14 +122,9 @@ function LeaveAdminContent() {
     return true;
   });
 
-  // Calendar State
-  const [calendarMonth, setCalendarMonth] = useState<Date>(new Date());
-
-  const daysInMonth = useMemo(() => {
-    const start = startOfMonth(calendarMonth);
-    const end = endOfMonth(calendarMonth);
-    return eachDayOfInterval({ start, end });
-  }, [calendarMonth]);
+  const [calendarMonth, setCalendarMonth] = useState(() =>
+    parseISO(organisationDate(new Date(), timeZone)),
+  );
 
   const [isRolloverOpen, setIsRolloverOpen] = useState(false);
   const [rolloverYear, setRolloverYear] = useState(String(new Date().getFullYear()));
@@ -410,95 +410,14 @@ function LeaveAdminContent() {
           </TabsContent>
 
           <TabsContent value="calendar">
-            <Card>
-              <CardHeader>
-                <div className="flex justify-between items-center">
-                  <CardTitle>Team Absence Calendar</CardTitle>
-                  <div className="flex gap-2">
-                    <Button
-                      variant="outline"
-                      onClick={() => {
-                        const d = new Date(calendarMonth);
-                        d.setMonth(d.getMonth() - 1);
-                        setCalendarMonth(d);
-                      }}
-                    >
-                      Prev
-                    </Button>
-                    <div className="font-semibold text-lg flex items-center justify-center min-w-[150px]">
-                      {format(calendarMonth, "MMMM yyyy")}
-                    </div>
-                    <Button
-                      variant="outline"
-                      onClick={() => {
-                        const d = new Date(calendarMonth);
-                        d.setMonth(d.getMonth() + 1);
-                        setCalendarMonth(d);
-                      }}
-                    >
-                      Next
-                    </Button>
-                  </div>
-                </div>
-              </CardHeader>
-              <CardContent className="overflow-x-auto">
-                {/* A simplified visual grid */}
-                <div className="min-w-[1000px] border rounded-md">
-                  <div className="flex bg-muted/50 border-b">
-                    <div className="w-[200px] p-2 font-semibold border-r shrink-0">Employee</div>
-                    {daysInMonth.map((day) => (
-                      <div
-                        key={day.toISOString()}
-                        className="flex-1 min-w-[30px] p-1 text-center border-r text-xs"
-                      >
-                        {format(day, "d")}
-                      </div>
-                    ))}
-                  </div>
-
-                  {employees.map((emp) => {
-                    // Get approved/taken leaves for this employee in this month
-                    const empRequests = allRequests.filter(
-                      (r) =>
-                        r.employeeId === emp.id &&
-                        (r.status === "Approved" || r.status === "Taken"),
-                    );
-
-                    if (empRequests.length === 0) return null; // Only show if they have leave this month
-
-                    return (
-                      <div key={emp.id} className="flex border-b hover:bg-muted/10">
-                        <div
-                          className="w-[200px] p-2 text-sm font-medium border-r shrink-0 truncate"
-                          title={`${emp.preferredName}`}
-                        >
-                          {emp.preferredName}
-                        </div>
-                        {daysInMonth.map((day) => {
-                          const isLeave = empRequests.some((r) => {
-                            const approvedDates = r.policySnapshot.workingDates;
-                            if (Array.isArray(approvedDates)) {
-                              return approvedDates.includes(format(day, "yyyy-MM-dd"));
-                            }
-                            const start = parseISO(r.startDate);
-                            const end = parseISO(r.endDate);
-                            return day >= start && day <= end;
-                          });
-
-                          return (
-                            <div
-                              key={day.toISOString()}
-                              className={`flex-1 min-w-[30px] border-r ${isLeave ? "bg-primary/20" : ""}`}
-                              title={isLeave ? "On Leave" : ""}
-                            />
-                          );
-                        })}
-                      </div>
-                    );
-                  })}
-                </div>
-              </CardContent>
-            </Card>
+            <TeamLeaveCalendar
+              month={calendarMonth}
+              onMonthChange={setCalendarMonth}
+              employees={employees}
+              requests={allRequests}
+              workingDays={appSettings.workingDays}
+              holidays={holidayCalendar}
+            />
           </TabsContent>
 
           {currentUser.activeRole === "HR" && (

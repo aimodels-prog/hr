@@ -1,4 +1,5 @@
 import { getApplicationDataServices } from "./application-data.ts";
+import { STANDARD_WORKDAY_HOURS, STANDARD_WORKWEEK_HOURS } from "./working-hours.ts";
 import type { ActorContext, AppSettings } from "./types.ts";
 import { canChangeCompanySettings } from "../auth/company-setup-policy.ts";
 import {
@@ -56,8 +57,8 @@ export class SettingsService {
       timezone: "Asia/Muscat",
       baseCurrency: "OMR",
       workingDays: [0, 1, 2, 3, 4],
-      standardDailyHours: 8,
-      standardWeeklyHours: 40,
+      standardDailyHours: STANDARD_WORKDAY_HOURS,
+      standardWeeklyHours: STANDARD_WORKWEEK_HOURS,
       probationDurationMonths: 3,
       leaveYearStart: "01-01",
       leaveIncludesWeekends: true,

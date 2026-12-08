@@ -110,10 +110,10 @@ test("new employees are only expected to record hours from their joining date", 
     service.getPeriods()[0]!.id,
     employee,
   );
-  assert.equal(sheet.expectedHours, 16);
+  assert.equal(sheet.expectedHours, 18);
 });
 
-test("a monthly timesheet accepts eight net hours, not eight elapsed hours across lunch", () => {
+test("a monthly timesheet counts punch-to-punch time and still requires the full nine-hour target", () => {
   const { storage, service } = harness();
   storage.writeCollection(
     "employees",
@@ -149,8 +149,8 @@ test("a monthly timesheet accepts eight net hours, not eight elapsed hours acros
   const period = service.getPeriods()[0]!;
   const sheet = service.getOrCreateTimesheet("employee-omar", period.id, employee);
   const summary = service.getPeriodSummary("employee-omar", period, sheet);
-  assert.equal(summary.requiredWorkHours, 16);
-  assert.equal(summary.workedHours, 15);
+  assert.equal(summary.requiredWorkHours, 18);
+  assert.equal(summary.workedHours, 17);
   assert.throws(() => service.submitTimesheet(sheet.id, employee), /remaining 1 expected hour/);
 });
 

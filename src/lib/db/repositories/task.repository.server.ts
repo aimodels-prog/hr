@@ -1,5 +1,6 @@
 import "@tanstack/react-start/server-only";
 import { employeeDocumentLink } from "../../data/document-links.ts";
+import { approvalActionUrl } from "../../data/approval-links.ts";
 
 import { randomUUID } from "node:crypto";
 
@@ -195,6 +196,7 @@ export async function listTasksForActorInDatabase(
           l.status IN ('Amendment Pending HR','Cancellation Pending')
           OR (l.status='Pending HR' AND (
             (l.policy_snapshot->'specialRequest' IS NOT NULL AND ${role}='HR'
+              AND l.policy_snapshot->'specialRequest'->>'excludedHrReviewerEmployeeId' IS DISTINCT FROM ${employeeId}
               AND NOT l.chain_approvals @> '[{"role":"Country Manager","status":"Pending"}]'::jsonb
               AND l.chain_approvals @> '[{"role":"HR","status":"Pending"}]'::jsonb)
             OR (l.policy_snapshot->'noticeException' IS NOT NULL AND ${role}='HR'
@@ -517,13 +519,11 @@ export async function listTasksForActorInDatabase(
       SELECT 'document-verify-' || d.id, 'Documents', 'Verify employee document',
         'Review ' || coalesce(e.preferred_name,e.legal_name) || '''s employee document.', 'Normal',
         (d.created_at::date + 3)::text, NULL, 'Review document',
-        '/staff/employees/' || d.employee_id || '#section=documents&document=' || d.id,
+        '/staff/request-detail/Documents/' || d.id,
         'employee-document', d.id::text, d.employee_id::text, coalesce(e.preferred_name,e.legal_name)
       FROM employee_documents d JOIN employees e ON e.id=d.employee_id
       WHERE d.organisation_id=${organisationId} AND d.archived_at IS NULL AND ${role}='HR' AND d.status='Pending Verification'
-        AND NOT EXISTS (SELECT 1 FROM users du JOIN user_roles dur ON dur.user_id=du.id
-          JOIN roles dr ON dr.id=dur.role_id WHERE du.organisation_id=d.organisation_id
-          AND du.employee_id=d.employee_id AND dr.code='HR')
+        AND d.employee_id IS DISTINCT FROM ${employeeId}::uuid AND d.replaced_by_id IS NULL
 
       UNION ALL
       SELECT 'employment-hr-' || e.id, 'Employment details', 'Confirm employment details',
@@ -542,27 +542,22 @@ export async function listTasksForActorInDatabase(
 
       UNION ALL
       SELECT 'independent-hr-review-' || a.module || '-' || a.request_id, 'HR records',
-        CASE a.module WHEN 'Document' THEN 'Review assigned employee document'
-          WHEN 'Training Certificate' THEN 'Review assigned training certificate'
+        CASE a.module WHEN 'Training Certificate' THEN 'Review assigned training certificate'
           ELSE 'Confirm assigned employment details' END,
         'Review ' || coalesce(e.preferred_name,e.legal_name) || '''s ' || lower(a.module) || '.',
         'High', (a.created_at::date + 3)::text, NULL, 'Review now',
         '/staff/independent-record-reviews#review=' || a.request_id,
-        CASE a.module WHEN 'Document' THEN 'employee-document'
-          WHEN 'Training Certificate' THEN 'training-record' ELSE 'employee' END,
+        CASE a.module WHEN 'Training Certificate' THEN 'training-record' ELSE 'employee' END,
         a.request_id::text, a.requester_employee_id::text,
         coalesce(e.preferred_name,e.legal_name)
       FROM hr_independent_review_assignments a
       JOIN employees e ON e.id=a.requester_employee_id AND e.organisation_id=a.organisation_id
-      LEFT JOIN employee_documents d ON a.module='Document' AND d.id=a.request_id
-        AND d.organisation_id=a.organisation_id AND d.archived_at IS NULL
       LEFT JOIN training_records tr ON a.module='Training Certificate' AND tr.id=a.request_id
         AND tr.organisation_id=a.organisation_id AND tr.archived_at IS NULL
       WHERE a.organisation_id=${organisationId} AND a.archived_at IS NULL
         AND ${role}='Employee' AND a.reviewer_employee_id=${employeeId}::uuid
         AND a.requester_employee_id<>${employeeId}::uuid
-        AND ((a.module='Document' AND d.status='Pending Verification')
-          OR (a.module='Training Certificate' AND tr.hr_verified=false AND tr.rejected_at IS NULL)
+        AND ((a.module='Training Certificate' AND tr.certificate_file_id IS NOT NULL AND tr.hr_verified=false AND tr.rejected_at IS NULL)
           OR (a.module='Employment Confirmation' AND e.employment_confirmation_status='Pending HR Review'
             AND e.proposed_employment_details IS NOT NULL))
 
@@ -682,6 +677,7 @@ export async function listTasksForActorInDatabase(
       JOIN employees e ON e.id=u.employee_id AND e.organisation_id=o.organisation_id
       JOIN candidates c ON c.id=o.candidate_id AND c.organisation_id=o.organisation_id
       WHERE o.organisation_id=${organisationId} AND o.archived_at IS NULL AND o.status='Pending Approval'
+        AND ${role}='Line Manager'
         AND o.approver_user_id=${actor.userId}::uuid AND o.created_by<>${actor.userId}::uuid
         AND o.approval_requested_by<>${actor.userId}::uuid
         AND u.status='Active' AND e.status='Active' AND u.archived_at IS NULL AND e.archived_at IS NULL
@@ -696,6 +692,8 @@ export async function listTasksForActorInDatabase(
         WHEN 'attendance-correction' THEN (SELECT record_version FROM attendance_corrections v WHERE v.id::text=task_rows.source_id AND v.organisation_id=${organisationId})
         WHEN 'overtime-claim' THEN (SELECT record_version FROM overtime_claims v WHERE v.id::text=task_rows.source_id AND v.organisation_id=${organisationId})
         WHEN 'training-request' THEN (SELECT record_version FROM training_requests v WHERE v.id::text=task_rows.source_id AND v.organisation_id=${organisationId})
+        WHEN 'training-record' THEN (SELECT record_version FROM training_records v WHERE v.id::text=task_rows.source_id AND v.organisation_id=${organisationId})
+        WHEN 'payroll-period' THEN (SELECT record_version FROM payroll_periods v WHERE v.id::text=task_rows.source_id AND v.organisation_id=${organisationId})
         WHEN 'employee-goal' THEN (SELECT record_version FROM employee_goals v WHERE v.id::text=task_rows.source_id AND v.organisation_id=${organisationId})
         WHEN 'site-visit-request' THEN (SELECT record_version FROM site_visit_requests v WHERE v.id::text=task_rows.source_id AND v.organisation_id=${organisationId})
         WHEN 'time-away' THEN (SELECT record_version FROM time_away v WHERE v.id::text=task_rows.source_id AND v.organisation_id=${organisationId})
@@ -712,7 +710,7 @@ export async function listTasksForActorInDatabase(
   const rows = [...result] as unknown as TaskRow[];
   const tasks = rows.map((row): AppTask => {
     const state = stateFor(row.due_date, row.state_override, today);
-    return {
+    const task: AppTask = {
       id: row.task_id,
       module: row.module,
       title: row.title,
@@ -731,6 +729,7 @@ export async function listTasksForActorInDatabase(
       ...(row.subject_employee_id ? { subjectEmployeeId: row.subject_employee_id } : {}),
       ...(row.subject_name ? { subjectName: row.subject_name } : {}),
     };
+    return isApprovalTask(task) ? { ...task, actionUrl: approvalActionUrl(task) } : task;
   });
   const stateOrder: Record<TaskState, number> = { Overdue: 0, "Due Soon": 1, Open: 2, Blocked: 3 };
   const priorityOrder: Record<NotificationPriority, number> = {

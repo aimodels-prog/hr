@@ -1,7 +1,16 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
-import { ArrowRight, ChevronDown, ClipboardList, Clock3, RotateCw, Search, X } from "lucide-react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  ArrowRight,
+  ChevronDown,
+  ClipboardCheck,
+  ClipboardList,
+  Clock3,
+  RotateCw,
+  Search,
+  X,
+} from "lucide-react";
 import { useCurrentUser } from "@/lib/auth";
 import {
   REQUEST_GROUPS,
@@ -12,7 +21,14 @@ import {
 import {
   getTrackedRequestsFn,
   getApprovalInboxFn,
+  getBulkApprovalOptionsFn,
 } from "@/lib/server-functions/request-tracking.server";
+import {
+  BulkApprovalDialog,
+  type BulkReviewItem,
+} from "@/components/requests/bulk-approval-dialog";
+import { BULK_APPROVAL_SELECTION_LIMIT, type BulkApprovalResult } from "@/lib/data/bulk-approval";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Button } from "@/components/ui/button";
 import { PageSections, SectionNavigation, SectionLink } from "@/components/ui/page-sections";
 import { approvalActionUrl } from "@/lib/data/approval-links";
@@ -87,22 +103,28 @@ function TrackedRequestRow({
             {view !== "my" && row.title !== row.module && (
               <p className="truncate text-sm text-muted-foreground">{row.title}</p>
             )}
-            {row.approvedBy.length > 0 && (
-              <p
-                className={cn(
-                  "mt-1 text-sm font-medium",
-                  row.group === "Approved" || row.group === "Waiting"
-                    ? "text-emerald-700"
-                    : "text-muted-foreground",
-                )}
-              >
-                {row.group === "Approved"
-                  ? "Approved by "
-                  : row.group === "Waiting"
-                    ? "Approved so far by "
-                    : "Earlier approval by "}
-                {row.approvedBy.join(", ")}
+            {row.correctedByName ? (
+              <p className="mt-1 text-sm font-medium text-emerald-700">
+                Corrected by {row.correctedByName}
               </p>
+            ) : (
+              row.approvedBy.length > 0 && (
+                <p
+                  className={cn(
+                    "mt-1 text-sm font-medium",
+                    row.group === "Approved" || row.group === "Waiting"
+                      ? "text-emerald-700"
+                      : "text-muted-foreground",
+                  )}
+                >
+                  {row.group === "Approved"
+                    ? "Approved by "
+                    : row.group === "Waiting"
+                      ? "Approved so far by "
+                      : "Earlier approval by "}
+                  {row.approvedBy.join(", ")}
+                </p>
+              )
             )}
             {row.group !== "Waiting" && row.group !== "Approved" && (
               <p className="mt-1 line-clamp-2 text-sm text-muted-foreground">{nextStep}</p>
@@ -173,6 +195,7 @@ function TrackedRequestRow({
 
 function RequestCentre() {
   const user = useCurrentUser();
+  const queryClient = useQueryClient();
   const search = Route.useSearch();
   const navigate = Route.useNavigate();
   const hr = user.activeRole === "HR";
@@ -203,6 +226,11 @@ function RequestCentre() {
   const [group, setGroup] = useState<RequestGroup>(view === "organisation" ? "Waiting" : "All");
   const [page, setPage] = useState(1);
   const [approvalModule, setApprovalModule] = useState("All");
+  const [selection, setSelection] = useState<Record<string, number>>({});
+  const [bulkReview, setBulkReview] = useState<readonly BulkReviewItem[] | null>(null);
+  const [bulkResult, setBulkResult] = useState("");
+  const [bulkOnly, setBulkOnly] = useState(false);
+  const [individualVersions, setIndividualVersions] = useState<Record<string, number>>({});
   useEffect(() => {
     const timeout = window.setTimeout(() => setServerQuery(query), 250);
     return () => window.clearTimeout(timeout);
@@ -213,7 +241,12 @@ function RequestCentre() {
     setModule("All");
     setGroup(view === "organisation" ? "Waiting" : "All");
     setApprovalModule("All");
-  }, [view, user.activeRole]);
+    setSelection({});
+    setBulkOnly(false);
+    setBulkReview(null);
+    setBulkResult("");
+    setIndividualVersions({});
+  }, [view, user.activeRole, user.id]);
   const requestQuery = useQuery({
     queryKey: ["request-tracker", actor, view, serverQuery, module, group, page],
     queryFn: () =>
@@ -243,15 +276,77 @@ function RequestCentre() {
     refetchInterval: 60_000,
     staleTime: 15_000,
   });
+  const bulkOptions = useQuery({
+    queryKey: ["approval-bulk-options", actor],
+    queryFn: () => getBulkApprovalOptionsFn({ data: { actor } }),
+    enabled:
+      typeof window !== "undefined" &&
+      view === "approvals" &&
+      ["HR", "Line Manager"].includes(user.activeRole) &&
+      Boolean(inbox.data?.length),
+    staleTime: 15_000,
+    refetchOnMount: "always",
+    refetchInterval: 60_000,
+  });
+  const availableOptions = new Map(
+    (bulkOptions.isError || inbox.isError ? [] : (bulkOptions.data ?? []))
+      .filter((item) => individualVersions[item.taskId] !== item.version)
+      .map((item) => [item.taskId, item]),
+  );
   const active = view === "approvals" ? inbox : requestQuery;
   const visibleApprovals = (inbox.data ?? []).filter(
     (task) =>
       (approvalModule === "All" || task.module === approvalModule) &&
+      (!bulkOnly || availableOptions.has(task.id)) &&
       [task.title, task.description, task.subjectName ?? "", task.module]
         .join(" ")
         .toLowerCase()
         .includes(query.trim().toLowerCase()),
   );
+  const eligibleApprovals: BulkReviewItem[] = visibleApprovals.flatMap((task) => {
+    const option = availableOptions.get(task.id);
+    return option && option.version === task.sourceVersion ? [{ task, option }] : [];
+  });
+  const selectedApprovals = eligibleApprovals.filter(
+    ({ option }) => selection[option.taskId] === option.version,
+  );
+  const finishedBulk = (results: readonly BulkApprovalResult[], interrupted: boolean) => {
+    const recorded = results.filter((result) => result.outcome === "recorded").length;
+    const changed = results.filter((result) => result.outcome === "changed").length;
+    const individual = results.length - recorded - changed;
+    if (individual) {
+      const selectedVersions = new Map(
+        bulkReview?.map(({ option }) => [option.taskId, option.version]),
+      );
+      setIndividualVersions((current) => {
+        const next = { ...current };
+        for (const result of results) {
+          const version = selectedVersions.get(result.taskId);
+          if (result.outcome === "review" && version !== undefined) next[result.taskId] = version;
+        }
+        return next;
+      });
+      setBulkOnly(false);
+    }
+    const message = [
+      `${recorded} ${recorded === 1 ? "approval recorded" : "approvals recorded"}.`,
+      changed ? `${changed} changed or are no longer assigned to you.` : "",
+      individual ? `${individual} need individual review.` : "",
+      interrupted
+        ? "The batch was interrupted. Check the refreshed queue before trying again."
+        : "",
+    ]
+      .filter(Boolean)
+      .join(" ");
+    setBulkResult(message);
+    setSelection({});
+    setBulkReview(null);
+    void Promise.all([
+      queryClient.invalidateQueries({ queryKey: ["approval-inbox"] }),
+      queryClient.invalidateQueries({ queryKey: ["approval-bulk-options"] }),
+      queryClient.invalidateQueries({ queryKey: ["request-tracker"] }),
+    ]);
+  };
   const approvalPageCount = Math.max(1, Math.ceil(visibleApprovals.length / APPROVAL_PAGE_SIZE));
   const approvalPage = Math.min(page, approvalPageCount);
   const pagedApprovals = visibleApprovals.slice(
@@ -260,12 +355,16 @@ function RequestCentre() {
   );
   const hasFilters =
     query.trim().length > 0 ||
-    (view === "approvals" ? approvalModule !== "All" : module !== "All" || group !== "All");
+    (view === "approvals"
+      ? approvalModule !== "All" || bulkOnly
+      : module !== "All" || group !== "All");
   const clearFilters = () => {
     setQuery("");
     setModule("All");
     setGroup("All");
     setApprovalModule("All");
+    setSelection({});
+    setBulkOnly(false);
     setPage(1);
   };
   const resultCount = view === "approvals" ? visibleApprovals.length : requestQuery.data?.total;
@@ -420,6 +519,7 @@ function RequestCentre() {
                         value={query}
                         onChange={(event) => {
                           setQuery(event.target.value);
+                          setSelection({});
                           setPage(1);
                         }}
                         placeholder={
@@ -435,8 +535,10 @@ function RequestCentre() {
                       <select
                         value={view === "approvals" ? approvalModule : module}
                         onChange={(event) => {
-                          if (view === "approvals") setApprovalModule(event.target.value);
-                          else setModule(event.target.value as typeof module);
+                          if (view === "approvals") {
+                            setApprovalModule(event.target.value);
+                            setSelection({});
+                          } else setModule(event.target.value as typeof module);
                           setPage(1);
                         }}
                         className="mt-1.5 h-10 w-full rounded-lg border border-input bg-background px-3 text-sm text-foreground outline-none focus-visible:border-primary focus-visible:ring-2 focus-visible:ring-primary/20"
@@ -504,6 +606,7 @@ function RequestCentre() {
                           aria-pressed={approvalModule === name}
                           onClick={() => {
                             setApprovalModule(name);
+                            setSelection({});
                             setPage(1);
                           }}
                           className={cn(
@@ -542,6 +645,11 @@ function RequestCentre() {
                   may be out of date.
                 </p>
               )}
+              {view === "approvals" && bulkResult && (
+                <p role="status" className="rounded-xl border bg-card px-4 py-3 text-sm">
+                  {bulkResult}
+                </p>
+              )}
               <section
                 aria-label={view === "approvals" ? "Approval queue" : "Request results"}
                 className="overflow-hidden rounded-2xl border bg-card shadow-sm"
@@ -558,6 +666,59 @@ function RequestCentre() {
                     <span className="text-xs text-muted-foreground">Updating…</span>
                   )}
                 </div>
+                {view === "approvals" && (availableOptions.size > 0 || bulkOnly) && (
+                  <div className="space-y-2 border-b bg-muted/25 px-4 py-3 sm:px-5">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        aria-pressed={bulkOnly}
+                        onClick={() => {
+                          setBulkOnly((old) => !old);
+                          setSelection({});
+                          setPage(1);
+                        }}
+                      >
+                        {bulkOnly ? "Show all approvals" : "Show bulk-eligible only"}
+                      </Button>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        disabled={!eligibleApprovals.length || bulkOptions.isFetching}
+                        onClick={() =>
+                          setSelection(
+                            Object.fromEntries(
+                              eligibleApprovals
+                                .slice(0, BULK_APPROVAL_SELECTION_LIMIT)
+                                .map(({ option }) => [option.taskId, option.version]),
+                            ),
+                          )
+                        }
+                      >
+                        {eligibleApprovals.length > BULK_APPROVAL_SELECTION_LIMIT
+                          ? `Select first ${BULK_APPROVAL_SELECTION_LIMIT} eligible`
+                          : `Select all eligible (${eligibleApprovals.length})`}
+                      </Button>
+                      {selectedApprovals.length > 0 && (
+                        <Button variant="ghost" size="sm" onClick={() => setSelection({})}>
+                          Clear selection
+                        </Button>
+                      )}
+                      <Button
+                        size="sm"
+                        disabled={!selectedApprovals.length || bulkOptions.isFetching}
+                        onClick={() => setBulkReview(selectedApprovals)}
+                      >
+                        <ClipboardCheck aria-hidden="true" /> Bulk approve
+                        {selectedApprovals.length ? ` (${selectedApprovals.length})` : ""}
+                      </Button>
+                    </div>
+                    <p className="text-xs text-muted-foreground">
+                      Selection includes matching eligible requests across pages. Requests without a
+                      checkbox need individual review.
+                    </p>
+                  </div>
+                )}
                 <div className="divide-y">
                   {view === "approvals" ? (
                     visibleApprovals.length ? (
@@ -568,6 +729,30 @@ function RequestCentre() {
                         >
                           <div className="grid gap-4 lg:grid-cols-[minmax(11rem,0.8fr)_minmax(16rem,1.4fr)_auto_auto] lg:items-center">
                             <div className="flex min-w-0 items-center gap-3">
+                              {(() => {
+                                const option = availableOptions.get(task.id);
+                                if (!option || option.version !== task.sourceVersion) return null;
+                                const checked = selection[task.id] === option.version;
+                                return (
+                                  <Checkbox
+                                    className="size-5"
+                                    aria-label={`Select ${task.title} for ${task.subjectName ?? "employee"}, ${option.date}`}
+                                    checked={checked}
+                                    disabled={
+                                      !checked &&
+                                      selectedApprovals.length >= BULK_APPROVAL_SELECTION_LIMIT
+                                    }
+                                    onCheckedChange={(next) =>
+                                      setSelection((old) => {
+                                        const updated = { ...old };
+                                        if (next === true) updated[task.id] = option.version;
+                                        else delete updated[task.id];
+                                        return updated;
+                                      })
+                                    }
+                                  />
+                                );
+                              })()}
                               <span
                                 className="flex size-10 shrink-0 items-center justify-center rounded-full bg-primary/10 text-sm font-semibold text-primary"
                                 aria-hidden="true"
@@ -601,6 +786,13 @@ function RequestCentre() {
                                   {task.description}
                                 </p>
                               )}
+                              {availableOptions.get(task.id)?.version === task.sourceVersion &&
+                                availableOptions.has(task.id) && (
+                                  <p className="mt-1 text-xs font-medium text-foreground">
+                                    {availableOptions.get(task.id)?.date} ·{" "}
+                                    {availableOptions.get(task.id)?.summary}
+                                  </p>
+                                )}
                             </div>
                             <div className="flex flex-wrap items-center gap-2">
                               <span
@@ -731,6 +923,15 @@ function RequestCentre() {
           )}
         </div>
       </PageSections>
+      {bulkReview && (
+        <BulkApprovalDialog
+          items={bulkReview}
+          approverName={user.displayName}
+          actor={actor}
+          onClose={() => setBulkReview(null)}
+          onComplete={finishedBulk}
+        />
+      )}
     </main>
   );
 }

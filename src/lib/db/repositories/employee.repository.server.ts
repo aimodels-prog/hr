@@ -1,4 +1,5 @@
 import "@tanstack/react-start/server-only";
+import { positionBelongsToDepartment } from "../../data/employment-position-options.ts";
 import {
   assertDirectProfileChanges,
   PROFILE_APPROVAL_RETIRED,
@@ -13,6 +14,10 @@ import {
   employmentReasonRequired,
 } from "../../data/change-reason-policy.ts";
 import { syncEmployeeAttendanceTracking } from "./attendance-tracking.repository.server.ts";
+import {
+  hasRequiredPersonalDetails,
+  statusWhenReadyForStaffRequests,
+} from "../../data/staff-request-readiness.ts";
 
 import { and, asc, eq, inArray, isNull, lte, ne, notInArray, sql } from "drizzle-orm";
 import {
@@ -457,10 +462,31 @@ export async function updatePersonalRecordInDatabase(
       false,
       isSelf ? "Personal details updated by employee" : "Personal details updated by HR",
     );
+    let readyStatus: "Active" | "Probation" | undefined;
+    if (current.status === "Onboarding" && current.employmentConfirmationStatus === "Confirmed") {
+      const [settings] = await tx
+        .select({ timezone: appSettings.timezone })
+        .from(appSettings)
+        .where(eq(appSettings.organisationId, organisationId))
+        .limit(1);
+      readyStatus = statusWhenReadyForStaffRequests(
+        current,
+        hasRequiredPersonalDetails({
+          ...current,
+          gender: changes.gender ?? current.gender,
+          maritalStatus: changes.maritalStatus ?? current.maritalStatus,
+          phone: changes.phone ?? current.phone,
+          address: changes.address ?? current.address,
+          emergencyContacts: changes.emergencyContacts ?? current.emergencyContacts,
+        }),
+        employmentCalendarDate(settings?.timezone ?? "UTC"),
+      );
+    }
     await tx
       .update(employees)
       .set({
         ...personalEmployeeValues(changes),
+        ...(readyStatus ? { status: readyStatus } : {}),
         updatedAt: new Date(),
         updatedBy: actor.userId ?? employeeId,
         recordVersion: sql`${employees.recordVersion} + 1`,
@@ -477,7 +503,12 @@ export async function updatePersonalRecordInDatabase(
       module: "core-hr",
       entityType: "employee",
       entityId: employeeId,
-      afterSummary: { changedFields: fields },
+      afterSummary: {
+        changedFields: fields,
+        ...(readyStatus
+          ? { previousEmployeeStatus: current.status, employeeStatus: readyStatus }
+          : {}),
+      },
       reason,
       riskLevel: isSelf ? "Low" : "Medium",
     });
@@ -937,6 +968,26 @@ async function applyEmploymentRecord(
 
   const departmentId = await resolveNamedMaster(departments, changes.department, "department");
   const positionId = await resolveNamedMaster(positions, changes.position, "position");
+  if (departmentId || positionId) {
+    const [position] = await tx
+      .select({ departmentId: positions.departmentId })
+      .from(positions)
+      .where(
+        and(
+          eq(positions.organisationId, organisationId),
+          eq(positions.id, positionId ?? current.positionId),
+        ),
+      )
+      .limit(1);
+    if (
+      !position ||
+      !positionBelongsToDepartment(position.departmentId, {
+        id: departmentId ?? current.departmentId,
+      })
+    ) {
+      throw new Error("The selected position does not belong to the selected department.");
+    }
+  }
   if (changes.position !== undefined || changes.lineManagerId !== undefined) {
     const [currentPosition] = await tx
       .select({ name: positions.name })
@@ -1562,7 +1613,7 @@ export async function createEmployeeInDatabase(
       )
       .limit(1);
     const [position] = await tx
-      .select({ id: positions.id })
+      .select({ id: positions.id, departmentId: positions.departmentId })
       .from(positions)
       .where(
         and(
@@ -1599,6 +1650,9 @@ export async function createEmployeeInDatabase(
       .limit(1);
     if (!department || !position || !location || !employmentType) {
       throw new Error("Select active department, position, location and employment type values.");
+    }
+    if (!positionBelongsToDepartment(position.departmentId, department)) {
+      throw new Error("The selected position does not belong to the selected department.");
     }
     const [grade] = input.grade
       ? await tx

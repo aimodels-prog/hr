@@ -1,4 +1,10 @@
 import { SafeForm } from "@/components/ui/safe-form";
+import {
+  employmentPositionIssue,
+  getEmploymentPositionOptions,
+  isEmploymentOption,
+  matchesEmploymentOptionId,
+} from "@/lib/data/employment-position-options";
 import { dependantSchema } from "@/lib/data/dependants";
 import { RequirementFields } from "@/components/documents/requirement-fields";
 import { getDocumentRequirementsFn } from "@/lib/server-functions/document-requirements.server";
@@ -35,6 +41,7 @@ import {
 import {
   Form,
   FormControl,
+  FormDescription,
   FormField,
   FormItem,
   FormLabel,
@@ -106,6 +113,7 @@ interface Props {
   onAllComplete?: () => void;
   compact?: boolean;
   hrEmploymentOnly?: boolean;
+  onEmploymentConfirmed?: () => void;
 }
 
 export function SelfServiceOnboardingForm({
@@ -113,6 +121,7 @@ export function SelfServiceOnboardingForm({
   onAllComplete,
   compact,
   hrEmploymentOnly,
+  onEmploymentConfirmed,
 }: Props) {
   const { getActorContext, activeRole, userId, workspaceEmail } = useCurrentUser();
   const hrMode = !!hrEmploymentOnly && ["HR", "Super Admin"].includes(activeRole);
@@ -150,6 +159,12 @@ export function SelfServiceOnboardingForm({
   }, [employeeId, empService, getActorContext, masterData, obService]);
 
   const employee = empService.getById(employeeId, getActorContext());
+  const supervisor =
+    hrMode && employee?.lineManagerId
+      ? empService
+          .getEmployeesWithReportingLine(getActorContext())
+          .find(({ id }) => id === employee.lineManagerId)
+      : undefined;
   const obCase = obService.getCaseByEmployeeId(employeeId, getActorContext());
   const tasks = hrMode
     ? (obCase?.tasks ?? []).filter(isHrOwnedSetupTask)
@@ -332,6 +347,7 @@ export function SelfServiceOnboardingForm({
           positions={masterData.list("positions", false)}
           locations={masterData.list("locations", false)}
           employmentTypes={masterData.list("employmentTypes", false)}
+          assignedSupervisorEmail={supervisor?.workspaceEmail || supervisor?.workEmail || ""}
           onSubmit={async (details) => {
             try {
               const updated = await obService.submitSelfServiceAsync(
@@ -353,8 +369,9 @@ export function SelfServiceOnboardingForm({
               });
               await empService.hydrateCompatibilityCache(getActorContext());
               releaseIfEmployeeSetupComplete(updated.tasks);
-              toast.success("Employment details saved");
+              toast.success("Employment details confirmed");
               refresh();
+              onEmploymentConfirmed?.();
             } catch (error: unknown) {
               toast.error(
                 error instanceof Error ? error.message : "Failed to save employment details",
@@ -479,7 +496,7 @@ function databaseId(record: MasterRecord): string {
 }
 
 function employeeSelectableRecords(records: MasterRecord[]): MasterRecord[] {
-  return records.filter((record) => record.code !== "SELF-SETUP");
+  return records.filter(isEmploymentOption);
 }
 
 function selectedMasterId(records: MasterRecord[], name: string): string {
@@ -495,6 +512,7 @@ function EmploymentDetailsSection({
   positions,
   locations,
   employmentTypes,
+  assignedSupervisorEmail,
   onSubmit,
 }: {
   employee: Employee;
@@ -504,6 +522,7 @@ function EmploymentDetailsSection({
   positions: MasterRecord[];
   locations: MasterRecord[];
   employmentTypes: MasterRecord[];
+  assignedSupervisorEmail: string;
   onSubmit: (details: z.infer<typeof employmentSchema>) => void;
 }) {
   const form = useForm<z.infer<typeof employmentSchema>>({
@@ -531,12 +550,21 @@ function EmploymentDetailsSection({
       lineManagerEmail:
         employee.proposedEmploymentDetails?.lineManagerEmail ??
         employee.proposedLineManagerEmail ??
-        "",
+        assignedSupervisorEmail,
       visaRequired:
         employee.proposedEmploymentDetails?.visaRequired ?? employee.visaRequired ?? true,
     },
   });
   const entryType = form.watch("staffEntryType");
+  const departmentId = form.watch("departmentId");
+  const positionId = form.watch("positionId");
+  const department = departments.find((record) => matchesEmploymentOptionId(record, departmentId));
+  const selectedPosition = positions.find((record) =>
+    matchesEmploymentOptionId(record, positionId),
+  );
+  const availablePositions = getEmploymentPositionOptions(positions, department);
+  const positionIssue = employmentPositionIssue(department, selectedPosition, departments);
+  const showPositionIssue = !!positionId && !!positionIssue && !done;
 
   const selectField = (
     name: "departmentId" | "positionId" | "locationId" | "employmentTypeId",
@@ -549,10 +577,39 @@ function EmploymentDetailsSection({
       render={({ field }) => (
         <FormItem>
           <FormLabel>{label} *</FormLabel>
-          <Select value={field.value} onValueChange={field.onChange} disabled={done}>
+          <Select
+            value={field.value}
+            onValueChange={(value) => {
+              if (!value) return;
+              field.onChange(value);
+              if (name === "departmentId" && positionId) {
+                const nextDepartment = departments.find((record) => databaseId(record) === value);
+                if (
+                  !selectedPosition ||
+                  !getEmploymentPositionOptions(positions, nextDepartment).includes(
+                    selectedPosition,
+                  )
+                ) {
+                  form.setValue("positionId", "", { shouldDirty: true });
+                  form.clearErrors("positionId");
+                }
+              }
+            }}
+            disabled={done || (name === "positionId" && availablePositions.length === 0)}
+          >
             <FormControl>
-              <SelectTrigger>
-                <SelectValue placeholder={`Select ${label.toLowerCase()}`} />
+              <SelectTrigger
+                aria-invalid={name === "positionId" && showPositionIssue ? true : undefined}
+              >
+                <SelectValue
+                  placeholder={
+                    name === "positionId" && !department
+                      ? "Choose a department first"
+                      : `Select ${label.toLowerCase()}`
+                  }
+                >
+                  {name === "positionId" ? selectedPosition?.name : undefined}
+                </SelectValue>
               </SelectTrigger>
             </FormControl>
             <SelectContent>
@@ -563,6 +620,15 @@ function EmploymentDetailsSection({
               ))}
             </SelectContent>
           </Select>
+          {name === "positionId" && showPositionIssue ? (
+            <FormDescription className="text-destructive" role="alert">
+              {positionIssue}
+            </FormDescription>
+          ) : name === "positionId" && department && !availablePositions.length && !done ? (
+            <FormDescription>
+              No active positions are available for {department.name}.
+            </FormDescription>
+          ) : null}
           <FormMessage />
         </FormItem>
       )}
@@ -577,7 +643,16 @@ function EmploymentDetailsSection({
       done={done}
     >
       <Form {...form}>
-        <SafeForm onSubmit={form.handleSubmit(onSubmit)} className="space-y-5">
+        <SafeForm
+          onSubmit={form.handleSubmit((values) => {
+            if (positionIssue) {
+              form.setError("positionId", { message: positionIssue });
+              return;
+            }
+            onSubmit(values);
+          })}
+          className="space-y-5"
+        >
           <FormField
             control={form.control}
             name="staffEntryType"
@@ -663,7 +738,7 @@ function EmploymentDetailsSection({
               )}
             />
             {selectField("departmentId", "Department", departments)}
-            {selectField("positionId", "Position", positions)}
+            {selectField("positionId", "Position", availablePositions)}
             {selectField("locationId", "Work location", locations)}
             {selectField("employmentTypeId", "Employment type", employmentTypes)}
             <FormField
@@ -694,7 +769,12 @@ function EmploymentDetailsSection({
           </div>
           {!done && (
             <div className="flex justify-end">
-              <Button type="submit">Save & Continue</Button>
+              <Button
+                type="submit"
+                disabled={showPositionIssue || (!!department && !availablePositions.length)}
+              >
+                Save and confirm
+              </Button>
             </div>
           )}
         </SafeForm>

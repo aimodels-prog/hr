@@ -688,6 +688,7 @@ export const saveAttendanceRecordFn = createServerFn({ method: "POST" })
       .object({
         actor: Actor,
         recordId: z.string().uuid().optional(),
+        expectedVersion: z.number().int().positive().optional(),
         row: AttendanceAdminRow,
         reason: z.string().trim().min(5).max(1000),
       })
@@ -698,7 +699,11 @@ export const saveAttendanceRecordFn = createServerFn({ method: "POST" })
     const v = await verify(data.actor);
     return saveAttendanceRecordInDatabase(
       v.organisationId,
-      { ...data.row, ...(data.recordId ? { recordId: data.recordId } : {}) },
+      {
+        ...data.row,
+        ...(data.recordId ? { recordId: data.recordId } : {}),
+        ...(data.expectedVersion === undefined ? {} : { expectedVersion: data.expectedVersion }),
+      },
       data.reason,
       v.actor,
     );

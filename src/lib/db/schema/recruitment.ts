@@ -3,6 +3,7 @@ import {
   boolean,
   check,
   date,
+  foreignKey,
   index,
   integer,
   jsonb,
@@ -232,6 +233,7 @@ export const candidates = pgTable(
     visaStatus: visaStatus("visa_status"),
     maritalStatus: candidateMaritalStatus("marital_status"),
     lastContactAt: timestamp("last_contact_at", { withTimezone: true, mode: "string" }),
+    firstViewedAt: timestamp("first_viewed_at", { withTimezone: true, mode: "string" }),
     followUpStatus: text("follow_up_status"),
     source: text("source"),
     aiScoreRange: text("ai_score_range"),
@@ -269,6 +271,7 @@ export const candidates = pgTable(
     ),
   },
   (table) => [
+    uniqueIndex("candidates_org_id_uidx").on(table.organisationId, table.id),
     uniqueIndex("candidates_org_email_unique_idx").on(
       table.organisationId,
       sql`lower(${table.email})`,
@@ -297,6 +300,59 @@ export const applicationStatus = pgEnum("application_status", [
   "Withdrawn",
 ]);
 
+export const candidateShortlistFolders = pgTable(
+  "candidate_shortlist_folders",
+  {
+    ...mutableRecordColumns,
+    organisationId: uuid("organisation_id")
+      .notNull()
+      .references(() => organisations.id, { onDelete: "restrict" }),
+    name: text("name").notNull(),
+  },
+  (table) => [
+    uniqueIndex("candidate_shortlist_folders_org_id_uidx").on(table.organisationId, table.id),
+    uniqueIndex("candidate_shortlist_folders_org_name_uidx")
+      .on(table.organisationId, sql`lower(btrim(${table.name}))`)
+      .where(sql`${table.archivedAt} IS NULL`),
+    check(
+      "candidate_shortlist_folder_name_length",
+      sql`char_length(btrim(${table.name})) BETWEEN 1 AND 80`,
+    ),
+  ],
+);
+
+export const candidateShortlistPoolMembers = pgTable(
+  "candidate_shortlist_pool_members",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    organisationId: uuid("organisation_id").notNull(),
+    folderId: uuid("folder_id").notNull(),
+    candidateId: uuid("candidate_id").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "string" })
+      .notNull()
+      .defaultNow(),
+    createdBy: uuid("created_by").notNull(),
+  },
+  (table) => [
+    uniqueIndex("shortlist_pool_folder_candidate_uidx").on(
+      table.organisationId,
+      table.folderId,
+      table.candidateId,
+    ),
+    index("shortlist_pool_candidate_idx").on(table.organisationId, table.candidateId),
+    foreignKey({
+      name: "shortlist_pool_folder_fk",
+      columns: [table.organisationId, table.folderId],
+      foreignColumns: [candidateShortlistFolders.organisationId, candidateShortlistFolders.id],
+    }).onDelete("cascade"),
+    foreignKey({
+      name: "shortlist_pool_candidate_fk",
+      columns: [table.organisationId, table.candidateId],
+      foreignColumns: [candidates.organisationId, candidates.id],
+    }).onDelete("cascade"),
+  ],
+);
+
 export const candidateApplications = pgTable(
   "candidate_applications",
   {
@@ -312,6 +368,7 @@ export const candidateApplications = pgTable(
       .notNull()
       .references(() => vacancies.id, { onDelete: "restrict" }),
     status: applicationStatus("status").notNull(),
+    shortlistFolderId: uuid("shortlist_folder_id"),
     cvFileId: uuid("cv_file_id")
       .notNull()
       .references(() => recruitmentDocuments.id, { onDelete: "restrict" }),
@@ -356,6 +413,15 @@ export const candidateApplications = pgTable(
     uniqueIndex("cand_app_cand_vac_unique_idx").on(table.candidateId, table.vacancyId),
     index("candidate_applications_org_status_idx").on(table.organisationId, table.status),
     index("candidate_applications_vacancy_idx").on(table.vacancyId),
+    index("candidate_applications_shortlist_folder_idx").on(
+      table.organisationId,
+      table.shortlistFolderId,
+    ),
+    foreignKey({
+      name: "candidate_applications_shortlist_folder_fk",
+      columns: [table.organisationId, table.shortlistFolderId],
+      foreignColumns: [candidateShortlistFolders.organisationId, candidateShortlistFolders.id],
+    }).onDelete("restrict"),
     index("candidate_applications_internal_employee_idx").on(
       table.organisationId,
       table.internalApplicantEmployeeId,

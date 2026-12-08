@@ -12,7 +12,7 @@ export interface RequestDecisionSnapshot {
 
 // The repository applies a source-specific decision regex after this coarse SQL prefilter.
 export const TRACKED_AUDIT_ACTION_PATTERN =
-  "^(submit|request|confirm|request-changes|approve|reject|decline|return|verify|moderate|lock|close|manager|reopen|time-away|extension)(-|$)";
+  "^(submit|request|confirm|request-changes|approve|reject|decline|return|verify|moderate|lock|close|manager|reopen|time-away|extension|cancel|withdraw)(-|$)";
 
 const record = (value: unknown): Record<string, unknown> | null =>
   value && typeof value === "object" && !Array.isArray(value)

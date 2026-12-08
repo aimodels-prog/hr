@@ -34,6 +34,7 @@ type ReviewerOption = {
   name: string;
   legalName: string;
   workEmail: string;
+  selfAttendanceEligible: boolean;
 };
 
 type PendingAssignment = {
@@ -136,6 +137,10 @@ export function ApprovalRoutingPanel() {
   );
   const selectedAttendanceReviewer = reviewers.find(
     (person) => person.employeeId === routing.managerlessExecutiveAttendanceReviewerEmployeeId,
+  );
+  const selfAttendanceOptions = reviewers.filter((person) => person.selfAttendanceEligible);
+  const selfAttendanceApprover = selfAttendanceOptions.find(
+    (person) => person.employeeId === routing.selfAttendanceApproverEmployeeId,
   );
   const reviewerUnavailable =
     Boolean(routing.hrOwnRequestReviewerEmployeeId) && !selectedReviewer && !loading;
@@ -243,8 +248,7 @@ export function ApprovalRoutingPanel() {
             <CardHeader>
               <CardTitle>When HR requests something</CardTitle>
               <CardDescription>
-                An HR team member cannot approve their own request. Choose an independent colleague
-                with an active VIA HR account.
+                HR requests normally go to an independent colleague with an active VIA HR account.
               </CardDescription>
             </CardHeader>
             <CardContent className="space-y-3">
@@ -271,8 +275,7 @@ export function ApprovalRoutingPanel() {
                   {selectedReviewer
                     ? `${selectedReviewer.name || selectedReviewer.legalName} — ${selectedReviewer.workEmail}`
                     : "No independent reviewer is assigned."}{" "}
-                  Only a Super Admin outside HR can change this choice. That role does not approve
-                  the requests.
+                  Only a Super Admin outside HR can change this choice.
                 </p>
               )}
               {!routing.hrOwnRequestReviewerEmployeeId && (
@@ -305,6 +308,44 @@ export function ApprovalRoutingPanel() {
               )}
             </CardContent>
           </Card>
+          {canAssignIndependentReviewer && (
+            <Card>
+              <CardHeader>
+                <CardTitle>Own attendance request exception</CardTitle>
+                <CardDescription>
+                  Allow one employee who already has both HR and Super Admin access to approve their
+                  own official visits and attendance corrections at the HR step. They must use Super
+                  Admin view and leave a comment. The decision is recorded under their name.
+                </CardDescription>
+              </CardHeader>
+              <CardContent className="space-y-2">
+                <SearchableSelect
+                  aria-label="Own attendance request exception"
+                  value={routing.selfAttendanceApproverEmployeeId ?? ""}
+                  onValueChange={(employeeId) =>
+                    setRouting((current) => ({
+                      ...current,
+                      selfAttendanceApproverEmployeeId: employeeId || null,
+                    }))
+                  }
+                  options={[
+                    { value: "", label: "No exception (default)" },
+                    ...selfAttendanceOptions.map((person) => ({
+                      value: person.employeeId,
+                      label: `${person.name || person.legalName} — ${person.workEmail}`,
+                    })),
+                  ]}
+                  placeholder="No exception (default)"
+                  searchPlaceholder="Search eligible accounts"
+                />
+                {routing.selfAttendanceApproverEmployeeId && !selfAttendanceApprover && (
+                  <p role="status" className="text-sm text-muted-foreground">
+                    The selected account is no longer eligible. The exception is inactive.
+                  </p>
+                )}
+              </CardContent>
+            </Card>
+          )}
           {canAssignIndependentReviewer && (
             <Card>
               <CardHeader>

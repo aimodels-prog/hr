@@ -36,6 +36,15 @@ test("long requests use their configured notice and disabled rules do not block"
   );
 });
 
+test("a booking across New Year uses the usual 60-day notice, including older stored rules", () => {
+  const stored = JSON.stringify(rules) as unknown as typeof rules;
+  assert.equal(leaveNoticeAssessment(stored, 10, "2027-02-05", "2026-12-07"), null);
+  assert.deepEqual(leaveNoticeAssessment(stored, 10, "2027-02-04", "2026-12-07"), {
+    requiredDays: 60,
+    actualDays: 59,
+  });
+});
+
 test("special requests require a meaningful explanation", () => {
   assert.throws(() => validateLeaveNoticeException("too short"), /at least 10 characters/);
   assert.equal(validateLeaveNoticeException("  Family emergency  "), "Family emergency");

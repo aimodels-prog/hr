@@ -1,0 +1,1 @@
+ALTER TABLE "public_holidays" ADD COLUMN "credited_hours" numeric(5, 2);

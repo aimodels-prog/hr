@@ -1,4 +1,6 @@
 import "@tanstack/react-start/server-only";
+import { verifyDelegatedApproval, type DelegatedApproval } from "../../data/delegated-approval.ts";
+import { delegatedReviewer } from "./delegated-approval.repository.server.ts";
 import { and, eq, isNull, or, sql, desc, asc, inArray } from "drizzle-orm";
 import { getDatabaseClient } from "../client.ts";
 import { timeAway } from "../schema/time-away.ts";
@@ -344,7 +346,9 @@ export async function decideTimeAway(
     id: string;
     version: number;
     action: "Approve" | "Reject" | "Cancel";
+    ownCancellation?: boolean;
     note: string;
+    override?: DelegatedApproval | undefined;
   },
   actor: AuditActorContext,
 ) {
@@ -364,7 +368,18 @@ export async function decideTimeAway(
     if (!record) throw new Error("Time-away record not found.");
     if (record.recordVersion !== input.version || record.status !== "Pending HR")
       throw new Error("This record has already changed. Refresh before continuing.");
+    const delegated = verifyDelegatedApproval({
+      role: actor.activeRole,
+      override: input.override,
+      comment: input.note,
+      recordVersion: record.recordVersion,
+      pending: input.action !== "Cancel",
+      self: record.employeeId === actor.employeeId || record.createdBy === actor.userId,
+    });
+    let onBehalfOf: Awaited<ReturnType<typeof delegatedReviewer>> | undefined;
     if (input.action === "Cancel") {
+      if (input.ownCancellation && record.employeeId !== actor.employeeId)
+        throw new Error("You can only cancel your own request.");
       if (!hr(actor) && record.employeeId !== actor.employeeId) {
         const [person] = await tx
           .select({ manager: employees.lineManagerId })
@@ -385,15 +400,20 @@ export async function decideTimeAway(
         record.employeeId,
         tx,
       );
+      if (delegated)
+        onBehalfOf = await delegatedReviewer(tx, org, "HR", independentReviewer?.employeeId);
       if (independentReviewer) {
-        if (!actorIsIndependentHrReviewer(actor, record.employeeId, independentReviewer))
+        if (
+          !delegated &&
+          !actorIsIndependentHrReviewer(actor, record.employeeId, independentReviewer)
+        )
           throw new Error("Only the assigned independent reviewer can decide this time away.");
       } else {
         if (await independentReviewerForHrEmployee(org, record.employeeId, tx))
           throw new Error(
             "This HR request needs an independent reviewer assignment before a decision.",
           );
-        if (!hr(actor)) throw new Error("Only HR can review time away.");
+        if (!delegated && !hr(actor)) throw new Error("Only HR can review time away.");
       }
       if (record.employeeId === actor.employeeId || record.createdBy === actor.userId)
         throw new Error("Another HR reviewer must review your own record.");
@@ -467,7 +487,8 @@ export async function decideTimeAway(
       module: "attendance",
       entityType: "time-away",
       entityId: record.id,
-      reason: "HR time-away workflow updated",
+      afterSummary: { status, ...(onBehalfOf ? { onBehalfOf } : {}) },
+      reason: input.note.trim() || "HR time-away workflow updated",
       riskLevel: "Low",
     });
   });

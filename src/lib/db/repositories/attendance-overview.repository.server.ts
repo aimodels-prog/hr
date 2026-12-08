@@ -5,12 +5,7 @@ import { getDatabaseClient } from "../client.ts";
 import { employees, users } from "../schema/employee.ts";
 import { locations, publicHolidays } from "../schema/master-data.ts";
 import { appSettings } from "../schema/organisation.ts";
-import {
-  attendancePolicies,
-  attendanceRecords,
-  officeExceptions,
-  siteVisitRequests,
-} from "../schema/time.ts";
+import { attendanceRecords, officeExceptions, siteVisitRequests } from "../schema/time.ts";
 import { leaveRequests } from "../schema/leave.ts";
 import { timeAway } from "../schema/time-away.ts";
 import { travelRequests } from "../schema/travel-payroll.ts";
@@ -21,7 +16,7 @@ import { getAttendanceTrackingPolicy } from "./attendance-tracking.repository.se
 import { isAttendanceTracked } from "../../data/attendance-tracking.ts";
 import { attendanceDayCredit } from "../../data/attendance-day-credit.ts";
 import { siteVisitEffectiveEndTime } from "../../data/site-visit.ts";
-import { recordedWorkingHours } from "../../data/recorded-hours.ts";
+import { recordedAttendanceHours } from "../../data/recorded-hours.ts";
 import {
   approvedLeaveFraction,
   approvedLeaveCoversDate,
@@ -63,14 +58,6 @@ export async function getTodayAttendanceOverview(
     .where(eq(appSettings.organisationId, org))
     .limit(1);
   if (!settings) throw new Error("Organisation work settings are missing.");
-  const [attendancePolicy] = await db
-    .select({
-      breakStart: attendancePolicies.breakStart,
-      breakMinutes: attendancePolicies.defaultBreakMinutes,
-    })
-    .from(attendancePolicies)
-    .where(eq(attendancePolicies.organisationId, org))
-    .limit(1);
   const date = organisationDate(now, settings.timezone);
   const configuredTime = settings.additionalSettings?.["attendanceFollowUpTime"];
   const followUpTime =
@@ -162,6 +149,7 @@ export async function getTodayAttendanceOverview(
             eq(publicHolidays.organisationId, org),
             eq(publicHolidays.holidayDate, date),
             eq(publicHolidays.isActive, true),
+            isNull(publicHolidays.archivedAt),
           ),
         ),
       db
@@ -256,9 +244,10 @@ export async function getTodayAttendanceOverview(
       const specialDay =
         exceptions.some((item) => item.employeeIds.includes(person.id)) ||
         ["Holiday", "Rest Day"].includes(record?.status ?? "");
-      const holiday = holidays.some(
-        (item) => !item.locationId || item.locationId === person.locationId,
-      );
+      const holidayRecord =
+        holidays.find((item) => item.locationId === person.locationId) ??
+        holidays.find((item) => !item.locationId || item.locationId === person.locationId);
+      const holiday = Boolean(holidayRecord);
       const tracked = isAttendanceTracked(tracking, person.id, date);
       const hasPunch =
         record?.source !== "Site Visit Auto" && Boolean(record?.clockInAt || record?.clockOutAt);
@@ -276,22 +265,22 @@ export async function getTodayAttendanceOverview(
         personAway.some((item) => item.status === "Pending HR");
       const status = completePunch
         ? "Clocked out"
-        : fraction >= 1
-          ? "On leave"
-          : fraction > 0
-            ? "Half-day leave"
-            : remote
-              ? "Working remotely"
-              : approvedVisits.length || record?.workMode === "Approved Site Visit"
-                ? "Official visit"
-                : approvedAway.length
-                  ? "Time away"
-                  : approvedTravel.length
-                    ? "Official travel"
-                    : !workday
-                      ? "Rest day"
-                      : holiday
-                        ? "Holiday"
+        : holiday && workday
+          ? "Holiday"
+          : fraction >= 1
+            ? "On leave"
+            : fraction > 0
+              ? "Half-day leave"
+              : remote
+                ? "Working remotely"
+                : approvedVisits.length || record?.workMode === "Approved Site Visit"
+                  ? "Official visit"
+                  : approvedAway.length
+                    ? "Time away"
+                    : approvedTravel.length
+                      ? "Official travel"
+                      : !workday
+                        ? "Rest day"
                         : specialDay
                           ? "Office exception"
                           : !tracked
@@ -319,8 +308,8 @@ export async function getTodayAttendanceOverview(
             return total + Math.max(0, fraction - unpaid);
           }, 0),
       );
-      const dayCredit = attendanceDayCredit({
-        actualWorkHours: recordedWorkingHours(record),
+      const calculatedDayCredit = attendanceDayCredit({
+        actualWorkHours: recordedAttendanceHours(record),
         standardDailyHours: Number(settings.standardDailyHours),
         clockIn: record?.clockInAt
           ? localTime(new Date(record.clockInAt), settings.timezone)
@@ -328,8 +317,6 @@ export async function getTodayAttendanceOverview(
         clockOut: record?.clockOutAt
           ? localTime(new Date(record.clockOutAt), settings.timezone)
           : null,
-        breakStart: attendancePolicy?.breakStart,
-        breakMinutes: record?.breakMinutes ?? attendancePolicy?.breakMinutes ?? 0,
         approvedIntervals: [
           ...approvedVisits.map((item) => ({
             startTime: item.startTime,
@@ -351,6 +338,18 @@ export async function getTodayAttendanceOverview(
         paidLeaveFraction,
         approvedRemoteWork: remote || (workday && approvedTravel.length > 0),
       });
+      const holidayHours =
+        holiday && workday
+          ? Number(holidayRecord?.creditedHours ?? settings.standardDailyHours)
+          : 0;
+      const dayCredit =
+        holidayHours > 0
+          ? {
+              ...calculatedDayCredit,
+              creditedHours: Math.max(calculatedDayCredit.creditedHours, holidayHours),
+              complete: true,
+            }
+          : calculatedDayCredit;
       const needsFollowUp = attendanceMorningFollowUpEligible({
         afterCutoff,
         workday,

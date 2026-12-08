@@ -59,6 +59,13 @@ test("HR pages have clear functional homes and no finance or system-settings esc
     "/staff/requests?view=approvals",
   );
   assert.equal(home("/staff/offers"), "Recruitment");
+  assert.equal(home("/staff/shortlist-folders"), "Recruitment");
+  assert.equal(
+    navigation("Employee")
+      .flatMap((group) => group.items)
+      .some((item) => item.url === "/staff/shortlist-folders"),
+    false,
+  );
   assert.equal(home("/staff/files"), "Documents");
   assert.equal(home("/staff/leave-policies"), "Settings");
   assert.equal(home("/staff/reports"), "Reports");

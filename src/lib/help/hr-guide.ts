@@ -669,6 +669,25 @@ export const hrGuide = [
     "recruitment:view_candidates",
   ),
   article(
+    "hr-shortlist-folders",
+    "hr",
+    "Recruitment",
+    "Organise candidates in shortlist folders",
+    "Keep candidates for a vacancy or future review together.",
+    "/staff/shortlist-folders",
+    "shortlist folders keep in view candidate pool vacancy applications organise",
+    [
+      "Open Recruitment, then Shortlist Folders. Choose New folder and give it a name your team will recognise.",
+      "In Candidate Pool or on a vacancy’s applications list, use the folder action on a candidate and choose the folder you want.",
+      "Return to Shortlist Folders and open the folder to view all the candidates saved there, including people from different vacancies.",
+    ],
+    "Putting a candidate in a folder does not schedule an interview or send them a message.",
+    [
+      "Removing someone from a folder does not remove their CV or application from the Candidate Pool.",
+    ],
+    "recruitment:view_candidates",
+  ),
+  article(
     "hr-referrals",
     "hr",
     "Recruitment",

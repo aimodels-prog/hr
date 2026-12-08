@@ -1,4 +1,8 @@
 import { SafeForm } from "@/components/ui/safe-form";
+import {
+  getEmploymentPositionOptions,
+  isEmploymentOption,
+} from "@/lib/data/employment-position-options";
 import { isCeoPosition, isSupervisorOptionalPosition } from "@/lib/data/executive-reporting";
 import { SearchableSelect } from "@/components/ui/searchable-select";
 import { useState, useMemo } from "react";
@@ -23,6 +27,7 @@ import {
 import {
   Form,
   FormControl,
+  FormDescription,
   FormField,
   FormItem,
   FormLabel,
@@ -152,9 +157,17 @@ function NewEmployeeRoute() {
     },
   });
 
+  const departmentName = form.watch("department");
+  const selectedDepartment = departments.find((record) => record.name === departmentName);
+  const availablePositions = getEmploymentPositionOptions(positions, selectedDepartment);
+
   const onSubmit = async (values: EmployeeFormValues) => {
     try {
       if (!currentUser) throw new Error("No active user context");
+      if (!availablePositions.some((position) => position.name === values.position)) {
+        form.setError("position", { message: "Choose a position for the selected department." });
+        return;
+      }
       const {
         baseMonthly,
         currency,
@@ -473,14 +486,31 @@ function NewEmployeeRoute() {
                   render={({ field }) => (
                     <FormItem>
                       <FormLabel>Department *</FormLabel>
-                      <Select onValueChange={field.onChange} defaultValue={field.value as string}>
+                      <Select
+                        value={field.value}
+                        onValueChange={(value) => {
+                          if (!value) return;
+                          field.onChange(value);
+                          const department = departments.find((record) => record.name === value);
+                          const position = form.getValues("position");
+                          if (
+                            position &&
+                            !getEmploymentPositionOptions(positions, department).some(
+                              (item) => item.name === position,
+                            )
+                          ) {
+                            form.setValue("position", "", { shouldDirty: true });
+                            form.clearErrors("position");
+                          }
+                        }}
+                      >
                         <FormControl>
                           <SelectTrigger>
                             <SelectValue placeholder="Select Department" />
                           </SelectTrigger>
                         </FormControl>
                         <SelectContent>
-                          {departments.map((d) => (
+                          {departments.filter(isEmploymentOption).map((d) => (
                             <SelectItem key={d.id} value={d.name}>
                               {d.name}
                             </SelectItem>
@@ -523,25 +553,36 @@ function NewEmployeeRoute() {
                       <FormLabel>Position *</FormLabel>
                       <Select
                         onValueChange={(value) => {
+                          if (!value) return;
                           field.onChange(value);
                           if (isCeoPosition(value))
                             form.setValue("lineManagerId", "", { shouldValidate: true });
                         }}
-                        defaultValue={field.value as string}
+                        value={field.value}
+                        disabled={!availablePositions.length}
                       >
                         <FormControl>
                           <SelectTrigger>
-                            <SelectValue placeholder="Select Position" />
+                            <SelectValue
+                              placeholder={
+                                selectedDepartment ? "Select position" : "Choose a department first"
+                              }
+                            />
                           </SelectTrigger>
                         </FormControl>
                         <SelectContent>
-                          {positions.map((d) => (
+                          {availablePositions.map((d) => (
                             <SelectItem key={d.id} value={d.name}>
                               {d.name}
                             </SelectItem>
                           ))}
                         </SelectContent>
                       </Select>
+                      {selectedDepartment && !availablePositions.length && (
+                        <FormDescription>
+                          No active positions are available for {selectedDepartment.name}.
+                        </FormDescription>
+                      )}
                       <FormMessage />
                     </FormItem>
                   )}

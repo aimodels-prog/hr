@@ -14,6 +14,8 @@ import {
   missingClockoutCandidates,
 } from "../src/lib/db/repositories/missing-clockout.repository.server.ts";
 import { getWorkforceAnalytics } from "../src/lib/db/repositories/workforce-analytics.repository.server.ts";
+import { getWeeklyRecognition } from "../src/lib/db/repositories/weekly-recognition.repository.server.ts";
+import { weeklyGoalMessage } from "../src/lib/data/weekly-goal-message.ts";
 import { listTimeAway } from "../src/lib/db/repositories/time-away.repository.server.ts";
 
 import {
@@ -241,6 +243,7 @@ test(
         organisationId,
         {
           recordId: manualId,
+          expectedVersion: 1,
           employeeId: reminderEmployeeId,
           date: "2026-02-02",
           clockIn: "08:05",
@@ -779,6 +782,7 @@ test(
         "worker-catchup",
         "pending",
         "after-hours",
+        "hr-corrected-open-day",
       ].entries()) {
         const visitDay = new Date(scheduledDay);
         visitDay.setUTCDate(visitDay.getUTCDate() + index + 1);
@@ -812,6 +816,21 @@ test(
           VALUES (${attendanceId}, ${organisationId}, ${officeEmployeeId}, ${visitDate},
             ${`${visitDate}T04:00:00.000Z`}, ${manualOut}, 30, 'Web', 'Present', ${officeUserId}, ${officeUserId})
         `;
+        if (scenario === "hr-corrected-open-day")
+          await saveAttendanceRecordInDatabase(
+            organisationId,
+            {
+              recordId: attendanceId,
+              expectedVersion: 1,
+              employeeId: officeEmployeeId,
+              date: visitDate,
+              clockIn: "04:15",
+              breakMinutes: 30,
+              source: "Manual Entry",
+            },
+            "HR confirmed the actual clock-in only.",
+            hrActor,
+          );
         if (scenario === "returned")
           await sql`
           INSERT INTO attendance_punch_events (organisation_id, attendance_record_id, employee_id,
@@ -845,7 +864,7 @@ test(
         ]);
         await processAttendanceScheduledWork(closureRun);
         const [afterFive] = await sql`
-          SELECT clock_out_at, calculated_hours FROM attendance_records WHERE id = ${attendanceId}
+          SELECT clock_in_at, clock_out_at, calculated_hours, status FROM attendance_records WHERE id = ${attendanceId}
         `;
         const automatic = scenario === "no-return" || scenario === "worker-catchup";
         assert.equal(
@@ -855,6 +874,17 @@ test(
         );
         if (automatic)
           assert.equal(Number(afterFive.calculated_hours), 8.5, "Deduct the recorded break");
+        if (scenario === "hr-corrected-open-day") {
+          assert.equal(new Date(afterFive.clock_in_at).toISOString(), `${visitDate}T04:15:00.000Z`);
+          assert.equal(afterFive.status, "Corrected");
+          const [finishedVisit] =
+            await sql`SELECT status FROM site_visit_requests WHERE id=${visitId}`;
+          assert.equal(
+            finishedVisit.status,
+            "Completed",
+            "The visit can close without changing the clock",
+          );
+        }
         const [audit] = await sql`
           SELECT count(*)::int AS count FROM audit_events
           WHERE entity_id = ${attendanceId} AND action = 'site-visit-auto-clock-out'
@@ -1215,6 +1245,7 @@ test(
         );
       }
       const analyticsAt = new Date(`${scheduledDate}T23:59:59Z`);
+      await sql`UPDATE employees SET weekly_hours = 32 WHERE organisation_id=${organisationId} AND id=${employeeId}`;
       for (const activeRole of ["Employee", "Accounts", "IT"] as const) {
         const personal = await getWorkforceAnalytics(
           organisationId,
@@ -1224,6 +1255,11 @@ test(
           analyticsAt,
         );
         assert.equal(personal.days.length, 7);
+        assert.equal(
+          personal.weeklyGoalHours,
+          45,
+          "The dashboard goal does not use contract hours",
+        );
         assert.deepEqual(personal.departments, []);
         assert.deepEqual(personal.recruitment, []);
         assert.deepEqual(personal.offices, []);
@@ -1463,6 +1499,128 @@ test(
       const original =
         await sql`SELECT clock_out_at FROM attendance_records WHERE organisation_id=${organisationId} AND employee_id=${employeeId} AND date='2026-09-15'`;
       assert.equal(original[0]?.clock_out_at, null);
+
+      await sql`UPDATE app_settings SET additional_settings = additional_settings ||
+        ${sql.json({ attendanceTracking: tracking })}::jsonb WHERE organisation_id = ${organisationId}`;
+      const webDate = new Date().toISOString().slice(0, 10);
+      const [webDay] = await sql`SELECT id,record_version FROM attendance_records
+        WHERE organisation_id=${organisationId} AND employee_id=${employeeId} AND date=${webDate}`;
+      const webRecordId =
+        webDay?.id ??
+        (await saveAttendanceRecordInDatabase(
+          organisationId,
+          {
+            employeeId,
+            date: webDate,
+            clockIn: "07:45",
+            breakMinutes: 0,
+            source: "Manual Entry",
+          },
+          "Record today's attendance for the correction test.",
+          hrActor,
+        ));
+      await saveAttendanceRecordInDatabase(
+        organisationId,
+        {
+          recordId: webRecordId,
+          expectedVersion: Number(webDay?.record_version ?? 1),
+          date: webDate,
+          employeeId,
+          clockIn: "08:00",
+          breakMinutes: 0,
+          source: "Manual Entry",
+        },
+        "Set the official time and leave clock-out blank for HR review.",
+        hrActor,
+      );
+      await assert.rejects(
+        captureAttendancePunchInDatabase(
+          organisationId,
+          {
+            employeeId,
+            direction: "out",
+            latitude: 25.2048,
+            longitude: 55.2708,
+            accuracyMeters: 5,
+            clientIp: "10.20.1.5",
+          },
+          employeeActor,
+        ),
+        /official attendance is already set/,
+      );
+      const [stillOfficial] =
+        await sql`SELECT clock_out_at,status FROM attendance_records WHERE id=${webRecordId}`;
+      assert.equal(stillOfficial?.clock_out_at, null);
+      assert.equal(stillOfficial?.status, "Corrected");
+
+      // Both dashboard summaries should agree on eligible office time at the
+      // same instant. Yesterday's unfinished record must not inflate either.
+      const recognitionAt = new Date("2031-05-15T12:25:00.000Z");
+      await sql`UPDATE app_settings SET additional_settings = additional_settings ||
+        ${sql.json({ attendanceLeaderboard: { enabled: true, hiddenEmployeeIds: [], revision: 1 } })}::jsonb
+        WHERE organisation_id=${organisationId}`;
+      for (const [date, clockOut] of [
+        ["2031-05-13", "2031-05-13T12:00:00Z"],
+        ["2031-05-14", null],
+        ["2031-05-15", null],
+      ] as const) {
+        await sql`INSERT INTO attendance_records
+          (organisation_id,employee_id,date,clock_in_at,clock_out_at,source,status,work_mode,location_id,created_by,updated_by)
+          VALUES (${organisationId},${employeeId},${date},${`${date}T04:00:00Z`},${clockOut},
+            'Hardware Terminal','Present','Office',${locationId},${hrUserId},${hrUserId})`;
+      }
+      const ranking = await getWeeklyRecognition(
+        organisationId,
+        { scope: "team", id: employeeId, hr: false, period: "week" },
+        recognitionAt,
+      );
+      assert.equal(ranking.scope, "team");
+      const liveChart = await getWorkforceAnalytics(
+        organisationId,
+        employeeActor,
+        "self",
+        7,
+        recognitionAt,
+      );
+      const liveGoal = weeklyGoalMessage({
+        days: liveChart.weeklyAttendanceDays ?? liveChart.days,
+        today: liveChart.today.date,
+        goalHours: 45,
+        weekStartDay: liveChart.weekStartDay ?? 1,
+        employeeId,
+      });
+      assert.equal(ranking.leaderboard.own?.minutes, 16 * 60 + 25);
+      assert.equal(ranking.leaderboard.own?.minutes, Math.round(liveGoal.workedHours * 60));
+      const [openDay] = await sql`SELECT clock_out_at FROM attendance_records
+        WHERE organisation_id=${organisationId} AND employee_id=${employeeId} AND date='2031-05-15'`;
+      assert.equal(openDay?.clock_out_at, null, "The leaderboard must never fill in a clock-out");
+
+      const rankedAway = randomUUID();
+      await sql`INSERT INTO time_away
+        (id,organisation_id,employee_id,date,start_time,end_time,category,status,treatment,reviewed_by,created_by,updated_by)
+        SELECT ${rankedAway},${organisationId},${employeeId},'2031-05-13',
+          to_char('2031-05-13T06:00:00Z'::timestamptz AT TIME ZONE timezone, 'HH24:MI'),
+          to_char('2031-05-13T07:00:00Z'::timestamptz AT TIME ZONE timezone, 'HH24:MI'),
+          'Personal matter','Approved','Paid time',${hrUserId},${employeeUserId},${hrUserId}
+        FROM app_settings WHERE organisation_id=${organisationId}`;
+      const ownRankedMinutes = async () => {
+        const result = await getWeeklyRecognition(
+          organisationId,
+          { scope: "team", id: employeeId, hr: false, period: "week" },
+          recognitionAt,
+        );
+        assert.equal(result.scope, "team");
+        return result.leaderboard.own?.minutes;
+      };
+      assert.equal(await ownRankedMinutes(), 15 * 60 + 25, "Paid Time Away is not ranked");
+
+      await sql`INSERT INTO audit_events
+        (organisation_id,actor_user_id,actor_employee_id,actor_display_name,action,module,entity_type,entity_id,occurred_at)
+        VALUES (${organisationId},${employeeUserId},${employeeId},'Employee',
+          'time-away-return','attendance','time-away',${rankedAway},'2031-05-13T06:30:00Z')`;
+      assert.equal(await ownRankedMinutes(), 15 * 60 + 55, "Rank measures the verified interval");
+      const [paidAway] = await sql`SELECT treatment FROM time_away WHERE id=${rankedAway}`;
+      assert.equal(paidAway?.treatment, "Paid time");
     } finally {
       delete process.env["VIA_HR_ATTENDANCE_NETWORK_ENFORCEMENT"];
       await sql.end();

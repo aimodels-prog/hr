@@ -4,6 +4,12 @@ import { useEffect, useState, useMemo } from "react";
 import { DashboardCharts } from "@/components/dashboards/dashboard-charts";
 import { useNavigate, useLocation, Link } from "@tanstack/react-router";
 import { useForm } from "react-hook-form";
+import {
+  employmentPositionIssue,
+  getEmploymentPositionOptions,
+  isEmploymentOption,
+  matchesEmploymentOptionId,
+} from "@/lib/data/employment-position-options";
 import { zodResolver } from "@hookform/resolvers/zod";
 import * as z from "zod";
 import {
@@ -53,6 +59,7 @@ import {
 import {
   Form,
   FormControl,
+  FormDescription,
   FormField,
   FormItem,
   FormLabel,
@@ -96,6 +103,8 @@ import { Textarea } from "@/components/ui/textarea";
 import { OverviewTab } from "./overview-tab";
 import { PersonalTab } from "./personal-tab";
 import { ProfilePhoto } from "@/components/employees/profile-photo";
+import { SelfServiceOnboardingForm } from "@/components/onboarding/self-service-onboarding-form";
+import { EmployeeApprovalsPanel } from "@/components/employees/employee-approvals-panel";
 import { DocumentsTab } from "./documents-tab";
 import { OnboardingOffboardingTab } from "./onboarding-offboarding-tab";
 import { LeaveTab } from "./leave-tab";
@@ -197,8 +206,10 @@ export function EmployeeProfileView({ employeeId: requestedEmployeeId }: { emplo
   const [isEditOpen, setIsEditOpen] = useState(false);
   const [isSalaryEditOpen, setIsSalaryEditOpen] = useState(false);
   const profileLocation = useLocation();
+  const canReviewStaffRequests = ["HR", "Super Admin"].includes(currentUser.activeRole);
   const sections = [
     "overview",
+    ...(canReviewStaffRequests ? ["approvals"] : []),
     "employment",
     "personal",
     "emergency_contacts",
@@ -419,6 +430,11 @@ export function EmployeeProfileView({ employeeId: requestedEmployeeId }: { emplo
     currentUser.activeRole === "HR" || currentUser.activeRole === "Super Admin";
   const canReviewEmployment =
     currentUser.activeRole === "HR" && employee.id !== currentUser.employeeId;
+  const needsEmploymentConfirmation =
+    canReviewEmployment &&
+    employee.status === "Onboarding" &&
+    (employee.employmentConfirmationStatus === "Not Submitted" ||
+      employee.employmentConfirmationStatus === "Changes Requested");
   const canEditCompensation =
     currentUser.activeRole === "Accounts" || currentUser.activeRole === "Super Admin";
   const canViewAudit = currentUser.permissions.has("system:audit_view");
@@ -445,6 +461,32 @@ export function EmployeeProfileView({ employeeId: requestedEmployeeId }: { emplo
     reason,
   });
 
+  const departmentName = quickSelectedValues.departments ?? form.watch("department");
+  const positionName = quickSelectedValues.positions ?? form.watch("position");
+  const selectedDepartment = departments.find((record) => record.name === departmentName);
+  const selectedPosition = positions.find((record) => record.name === positionName);
+  const availablePositions = getEmploymentPositionOptions(positions, selectedDepartment);
+  const positionIssue = employmentPositionIssue(selectedDepartment, selectedPosition, departments);
+  const proposal = employee.proposedEmploymentDetails;
+  const proposedDepartment =
+    proposal &&
+    departments.find((record) => matchesEmploymentOptionId(record, proposal.departmentId));
+  const proposedPosition =
+    proposal && positions.find((record) => matchesEmploymentOptionId(record, proposal.positionId));
+  const proposalPositionIssue =
+    proposal && employmentPositionIssue(proposedDepartment, proposedPosition, departments);
+
+  const clearIncompatiblePosition = (department: MasterRecord | undefined) => {
+    if (
+      !selectedPosition ||
+      getEmploymentPositionOptions(positions, department).includes(selectedPosition)
+    )
+      return;
+    setQuickSelectedValues((current) => ({ ...current, positions: undefined }));
+    form.setValue("position", "", { shouldDirty: true });
+    form.clearErrors("position");
+  };
+
   const employmentFormChanges = (values: z.infer<typeof editFormSchema>) => {
     const { reason: _reason, effectiveDate: _date, ...fields } = values;
     const proposed = {
@@ -468,6 +510,10 @@ export function EmployeeProfileView({ employeeId: requestedEmployeeId }: { emplo
   const onEditSubmit = async (values: z.infer<typeof editFormSchema>) => {
     try {
       if (!currentUser) return;
+      if (positionIssue) {
+        form.setError("position", { message: positionIssue });
+        return;
+      }
       const { effectiveDate, reason } = values;
       const changes = employmentFormChanges(values);
       try {
@@ -519,6 +565,13 @@ export function EmployeeProfileView({ employeeId: requestedEmployeeId }: { emplo
 
   const createEmploymentOption = async () => {
     if (quickAddBusy || !quickAddCollection || !quickAddName.trim()) return;
+    if (
+      quickAddCollection === "positions" &&
+      (!selectedDepartment || !isEmploymentOption(selectedDepartment))
+    ) {
+      toast.error("Choose a department before adding a position.");
+      return;
+    }
     if (quickAddCollection === "projects" && !quickProjectStartDate) {
       toast.error("Enter the project start date.");
       return;
@@ -548,6 +601,9 @@ export function EmployeeProfileView({ employeeId: requestedEmployeeId }: { emplo
         quickAddCollection,
         {
           name: quickAddName.trim(),
+          ...(quickAddCollection === "positions" && selectedDepartment
+            ? { departmentId: selectedDepartment.databaseId ?? selectedDepartment.id }
+            : {}),
           isActive: true,
           orderIndex: getMasterDataRepository(quickAddCollection).list().length,
         },
@@ -561,6 +617,7 @@ export function EmployeeProfileView({ employeeId: requestedEmployeeId }: { emplo
         grades: "grade",
       } as const;
       const createdCollection = quickAddCollection;
+      if (createdCollection === "departments") clearIncompatiblePosition(record);
       setQuickAddedOptions((current) => ({
         ...current,
         [createdCollection]: [...current[createdCollection], record],
@@ -590,6 +647,7 @@ export function EmployeeProfileView({ employeeId: requestedEmployeeId }: { emplo
 
   const decideEmploymentDetails = async (decision: "Confirmed" | "Changes Requested") => {
     if (!currentUser) return;
+    if (decision === "Confirmed" && proposalPositionIssue) return;
     if (decision === "Changes Requested" && employmentReviewNote.trim().length < 3) {
       toast.error("Explain what the employee needs to correct.");
       return;
@@ -872,6 +930,11 @@ export function EmployeeProfileView({ employeeId: requestedEmployeeId }: { emplo
             </div>
           </div>
           <div className="relative flex flex-wrap items-center gap-2 xl:justify-end">
+            {canReviewStaffRequests && (
+              <Button variant="secondary" onClick={() => setActiveTab("approvals")}>
+                <ClipboardCheck aria-hidden="true" /> Pending approvals
+              </Button>
+            )}
             {employee.candidateId && (
               <Button
                 asChild
@@ -1146,6 +1209,11 @@ export function EmployeeProfileView({ employeeId: requestedEmployeeId }: { emplo
             <TabsTrigger value="overview">
               <UserRound /> Overview
             </TabsTrigger>
+            {canReviewStaffRequests && (
+              <TabsTrigger value="approvals">
+                <ClipboardCheck /> Pending approvals
+              </TabsTrigger>
+            )}
             <TabsTrigger value="employment">
               <BriefcaseBusiness /> Employment
             </TabsTrigger>
@@ -1219,6 +1287,14 @@ export function EmployeeProfileView({ employeeId: requestedEmployeeId }: { emplo
           </>
         </TabsList>
         <div className="min-w-0">
+          {canReviewStaffRequests && activeTab === "approvals" && (
+            <TabsContent value="approvals" className="mt-0">
+              <EmployeeApprovalsPanel
+                key={requestedEmployeeId}
+                employeeId={rawEmployee?.databaseId ?? requestedEmployeeId}
+              />
+            </TabsContent>
+          )}
           <TabsContent value="overview" className="space-y-6 mt-0">
             <OverviewTab employee={employee} userMapping={userMapping} />
             {isHROrSuperAdmin && (
@@ -1289,20 +1365,8 @@ export function EmployeeProfileView({ employeeId: requestedEmployeeId }: { emplo
                           {[
                             ["Employee type", employee.proposedEmploymentDetails.staffEntryType],
                             ["Start date", employee.proposedEmploymentDetails.startDate],
-                            [
-                              "Department",
-                              departments.find(
-                                (item) =>
-                                  item.id === employee.proposedEmploymentDetails?.departmentId,
-                              )?.name ?? "Unavailable",
-                            ],
-                            [
-                              "Position",
-                              positions.find(
-                                (item) =>
-                                  item.id === employee.proposedEmploymentDetails?.positionId,
-                              )?.name ?? "Unavailable",
-                            ],
+                            ["Department", proposedDepartment?.name ?? "Unavailable"],
+                            ["Position", proposedPosition?.name ?? "Unavailable"],
                             [
                               "Location",
                               locations.find(
@@ -1347,6 +1411,11 @@ export function EmployeeProfileView({ employeeId: requestedEmployeeId }: { emplo
                       {canReviewEmployment &&
                         employee.employmentConfirmationStatus === "Pending HR Review" && (
                           <div className="space-y-3">
+                            {proposalPositionIssue && (
+                              <p className="text-sm text-destructive" role="alert">
+                                {proposalPositionIssue}
+                              </p>
+                            )}
                             <Textarea
                               value={employmentReviewNote}
                               onChange={(event) => setEmploymentReviewNote(event.target.value)}
@@ -1357,7 +1426,7 @@ export function EmployeeProfileView({ employeeId: requestedEmployeeId }: { emplo
                               <Button
                                 type="button"
                                 onClick={() => decideEmploymentDetails("Confirmed")}
-                                disabled={employmentDecisionPending}
+                                disabled={employmentDecisionPending || !!proposalPositionIssue}
                               >
                                 <ShieldCheck className="h-4 w-4" /> Confirm details
                               </Button>
@@ -1375,512 +1444,571 @@ export function EmployeeProfileView({ employeeId: requestedEmployeeId }: { emplo
                     </CardContent>
                   </Card>
                 )}
+                {needsEmploymentConfirmation && (
+                  <SelfServiceOnboardingForm
+                    employeeId={employeeId}
+                    hrEmploymentOnly
+                    onEmploymentConfirmed={() => setProfileVersion((version) => version + 1)}
+                  />
+                )}
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
                   <Card>
                     <CardHeader className="flex flex-row items-center justify-between">
                       <CardTitle>Employment Details</CardTitle>
-                      {canEditEmployment && employee.status !== "Archived" && (
-                        <Dialog
-                          open={isEditOpen}
-                          onOpenChange={(open) => {
-                            setIsEditOpen(open);
-                            if (open) {
-                              setQuickSelectedValues({});
-                              form.reset({
-                                department: employee.department,
-                                position: employee.position,
-                                grade: employee.grade || "",
-                                location: employee.location,
-                                projectId: employee.projectId || "",
-                                employmentType: employee.employmentType,
-                                staffEntryType: employee.staffEntryType || "Existing Employee",
-                                visaRequired: employee.visaRequired,
-                                startDate: employee.startDate,
-                                lineManagerId: employee.lineManagerId || "",
-                                effectiveDate: new Date().toISOString().slice(0, 10),
-                                reason: "",
-                              });
-                            }
-                          }}
-                        >
-                          <DialogTrigger asChild>
-                            <Button variant="ghost" size="sm" aria-label="Edit employment details">
-                              <Edit2 className="h-4 w-4" />
-                            </Button>
-                          </DialogTrigger>
-                          <DialogContent className="max-w-2xl max-h-[90vh] overflow-y-auto">
-                            <DialogHeader>
-                              <DialogTitle>Update Employment Records</DialogTitle>
-                              <DialogDescription>
-                                Future-dated changes stay pending until the effective date.
-                              </DialogDescription>
-                            </DialogHeader>
-                            <Form {...form}>
-                              <SafeForm
-                                onSubmit={form.handleSubmit(onEditSubmit)}
-                                className="space-y-4 pt-4"
+                      {canEditEmployment &&
+                        !needsEmploymentConfirmation &&
+                        employee.status !== "Archived" && (
+                          <Dialog
+                            open={isEditOpen}
+                            onOpenChange={(open) => {
+                              setIsEditOpen(open);
+                              if (open) {
+                                setQuickSelectedValues({});
+                                form.reset({
+                                  department: employee.department,
+                                  position: employee.position,
+                                  grade: employee.grade || "",
+                                  location: employee.location,
+                                  projectId: employee.projectId || "",
+                                  employmentType: employee.employmentType,
+                                  staffEntryType: employee.staffEntryType || "Existing Employee",
+                                  visaRequired: employee.visaRequired,
+                                  startDate: employee.startDate,
+                                  lineManagerId: employee.lineManagerId || "",
+                                  effectiveDate: new Date().toISOString().slice(0, 10),
+                                  reason: "",
+                                });
+                              }
+                            }}
+                          >
+                            <DialogTrigger asChild>
+                              <Button
+                                variant="ghost"
+                                size="sm"
+                                aria-label="Edit employment details"
                               >
-                                <div className="rounded-xl border bg-muted/25 p-4">
-                                  <p className="text-sm font-medium">Need a new option?</p>
-                                  <p className="mt-1 text-xs text-muted-foreground">
-                                    Add it here and it will be selected immediately. You do not need
-                                    to leave this employee record.
-                                  </p>
-                                  <div className="mt-3 flex flex-wrap gap-2">
-                                    {(
-                                      [
-                                        ["departments", "Department"],
-                                        ["positions", "Position"],
-                                        ["locations", "Work location"],
-                                        ["employmentTypes", "Employment type"],
-                                        ["projects", "Project"],
-                                        ["grades", "Grade"],
-                                      ] as const
-                                    ).map(([collection, label]) => (
-                                      <Button
-                                        key={collection}
-                                        type="button"
-                                        size="sm"
-                                        variant="outline"
-                                        disabled={quickAddBusy}
-                                        onClick={() => {
-                                          setQuickAddCollection(collection);
-                                          setQuickAddName("");
-                                          setQuickProjectStartDate("");
-                                        }}
-                                      >
-                                        <Plus className="h-3.5 w-3.5" /> Add {label.toLowerCase()}
-                                      </Button>
-                                    ))}
-                                  </div>
-                                  {quickAddCollection && (
-                                    <div className="mt-4 flex flex-col gap-2 rounded-lg border bg-background p-3 sm:flex-row sm:items-end">
-                                      <div className="flex-1 space-y-1.5">
-                                        <Label htmlFor="quick-add-employment-option">
-                                          New {quickAddLabels[quickAddCollection]}
-                                        </Label>
-                                        <Input
-                                          id="quick-add-employment-option"
-                                          value={quickAddName}
-                                          disabled={quickAddBusy}
-                                          autoFocus
-                                          onChange={(event) => setQuickAddName(event.target.value)}
-                                          onKeyDown={(event) => {
-                                            if (event.key === "Enter") {
-                                              event.preventDefault();
-                                              void createEmploymentOption();
-                                            }
-                                          }}
-                                        />
-                                      </div>
-                                      {quickAddCollection === "projects" && (
-                                        <div className="space-y-1.5">
-                                          <Label htmlFor="quick-project-start">
-                                            Project start date *
-                                          </Label>
-                                          <Input
-                                            id="quick-project-start"
-                                            type="date"
-                                            value={quickProjectStartDate}
-                                            disabled={quickAddBusy}
-                                            onChange={(event) =>
-                                              setQuickProjectStartDate(event.target.value)
-                                            }
-                                          />
-                                        </div>
-                                      )}
-                                      <div className="flex gap-2">
+                                <Edit2 className="h-4 w-4" />
+                              </Button>
+                            </DialogTrigger>
+                            <DialogContent className="max-w-2xl max-h-[90vh] overflow-y-auto">
+                              <DialogHeader>
+                                <DialogTitle>Update Employment Records</DialogTitle>
+                                <DialogDescription>
+                                  Future-dated changes stay pending until the effective date.
+                                </DialogDescription>
+                              </DialogHeader>
+                              <Form {...form}>
+                                <SafeForm
+                                  onSubmit={form.handleSubmit(onEditSubmit)}
+                                  className="space-y-4 pt-4"
+                                >
+                                  <div className="rounded-xl border bg-muted/25 p-4">
+                                    <p className="text-sm font-medium">Need a new option?</p>
+                                    <p className="mt-1 text-xs text-muted-foreground">
+                                      Add it here and it will be selected immediately. You do not
+                                      need to leave this employee record.
+                                    </p>
+                                    <div className="mt-3 flex flex-wrap gap-2">
+                                      {(
+                                        [
+                                          ["departments", "Department"],
+                                          ["positions", "Position"],
+                                          ["locations", "Work location"],
+                                          ["employmentTypes", "Employment type"],
+                                          ["projects", "Project"],
+                                          ["grades", "Grade"],
+                                        ] as const
+                                      ).map(([collection, label]) => (
                                         <Button
+                                          key={collection}
                                           type="button"
-                                          variant="ghost"
-                                          disabled={quickAddBusy}
-                                          onClick={() => setQuickAddCollection(null)}
-                                        >
-                                          Cancel
-                                        </Button>
-                                        <Button
-                                          type="button"
+                                          size="sm"
+                                          variant="outline"
                                           disabled={
                                             quickAddBusy ||
-                                            !quickAddName.trim() ||
-                                            (quickAddCollection === "projects" &&
-                                              !quickProjectStartDate)
+                                            (collection === "positions" &&
+                                              (!selectedDepartment ||
+                                                !isEmploymentOption(selectedDepartment)))
                                           }
-                                          onClick={() => createEmploymentOption()}
+                                          onClick={() => {
+                                            setQuickAddCollection(collection);
+                                            setQuickAddName("");
+                                            setQuickProjectStartDate("");
+                                          }}
                                         >
-                                          {quickAddBusy ? "Adding..." : "Add and select"}
+                                          <Plus className="h-3.5 w-3.5" /> Add {label.toLowerCase()}
                                         </Button>
-                                      </div>
+                                      ))}
                                     </div>
-                                  )}
-                                </div>
-                                <div className="grid grid-cols-2 gap-4">
-                                  <FormField
-                                    control={form.control}
-                                    name="department"
-                                    render={({ field }) => (
-                                      <FormItem>
-                                        <FormLabel>Department</FormLabel>
-                                        <Select
-                                          onValueChange={(value) => {
-                                            if (!value) return;
-                                            setQuickSelectedValues((current) => ({
-                                              ...current,
-                                              departments: undefined,
-                                            }));
-                                            field.onChange(value);
-                                          }}
-                                          value={quickSelectedValues.departments ?? field.value}
-                                        >
-                                          <FormControl>
-                                            <SelectTrigger>
-                                              <SelectValue>
-                                                {quickSelectedValues.departments ?? field.value}
-                                              </SelectValue>
-                                            </SelectTrigger>
-                                          </FormControl>
-                                          <SelectContent>
-                                            {departments.map((d) => (
-                                              <SelectItem key={d.id} value={d.name}>
-                                                {d.name}
-                                              </SelectItem>
-                                            ))}
-                                          </SelectContent>
-                                        </Select>
-                                      </FormItem>
-                                    )}
-                                  />
-                                  <FormField
-                                    control={form.control}
-                                    name="position"
-                                    render={({ field }) => (
-                                      <FormItem>
-                                        <FormLabel>Position</FormLabel>
-                                        <Select
-                                          onValueChange={(value) => {
-                                            if (!value) return;
-                                            setQuickSelectedValues((current) => ({
-                                              ...current,
-                                              positions: undefined,
-                                            }));
-                                            field.onChange(value);
-                                          }}
-                                          value={quickSelectedValues.positions ?? field.value}
-                                        >
-                                          <FormControl>
-                                            <SelectTrigger>
-                                              <SelectValue>
-                                                {quickSelectedValues.positions ?? field.value}
-                                              </SelectValue>
-                                            </SelectTrigger>
-                                          </FormControl>
-                                          <SelectContent>
-                                            {positions.map((d) => (
-                                              <SelectItem key={d.id} value={d.name}>
-                                                {d.name}
-                                              </SelectItem>
-                                            ))}
-                                          </SelectContent>
-                                        </Select>
-                                      </FormItem>
-                                    )}
-                                  />
-                                  <FormField
-                                    control={form.control}
-                                    name="grade"
-                                    render={({ field }) => (
-                                      <FormItem>
-                                        <FormLabel>Grade</FormLabel>
-                                        <Select
-                                          onValueChange={(value) => {
-                                            if (!value) return;
-                                            setQuickSelectedValues((current) => ({
-                                              ...current,
-                                              grades: undefined,
-                                            }));
-                                            field.onChange(value);
-                                          }}
-                                          value={quickSelectedValues.grades ?? field.value ?? ""}
-                                        >
-                                          <FormControl>
-                                            <SelectTrigger>
-                                              <SelectValue placeholder="None">
-                                                {quickSelectedValues.grades ?? field.value}
-                                              </SelectValue>
-                                            </SelectTrigger>
-                                          </FormControl>
-                                          <SelectContent>
-                                            <SelectItem value="none">None</SelectItem>
-                                            {grades.map((d) => (
-                                              <SelectItem key={d.id} value={d.name}>
-                                                {d.name}
-                                              </SelectItem>
-                                            ))}
-                                          </SelectContent>
-                                        </Select>
-                                      </FormItem>
-                                    )}
-                                  />
-                                  <FormField
-                                    control={form.control}
-                                    name="location"
-                                    render={({ field }) => (
-                                      <FormItem>
-                                        <FormLabel>Location</FormLabel>
-                                        <Select
-                                          onValueChange={(value) => {
-                                            if (!value) return;
-                                            setQuickSelectedValues((current) => ({
-                                              ...current,
-                                              locations: undefined,
-                                            }));
-                                            field.onChange(value);
-                                          }}
-                                          value={quickSelectedValues.locations ?? field.value}
-                                        >
-                                          <FormControl>
-                                            <SelectTrigger>
-                                              <SelectValue>
-                                                {quickSelectedValues.locations ?? field.value}
-                                              </SelectValue>
-                                            </SelectTrigger>
-                                          </FormControl>
-                                          <SelectContent>
-                                            {locations.map((d) => (
-                                              <SelectItem key={d.id} value={d.name}>
-                                                {d.name}
-                                              </SelectItem>
-                                            ))}
-                                          </SelectContent>
-                                        </Select>
-                                      </FormItem>
-                                    )}
-                                  />
-                                  <FormField
-                                    control={form.control}
-                                    name="employmentType"
-                                    render={({ field }) => (
-                                      <FormItem>
-                                        <FormLabel>Employment Type</FormLabel>
-                                        <Select
-                                          onValueChange={(value) => {
-                                            if (!value) return;
-                                            setQuickSelectedValues((current) => ({
-                                              ...current,
-                                              employmentTypes: undefined,
-                                            }));
-                                            field.onChange(value);
-                                          }}
-                                          value={quickSelectedValues.employmentTypes ?? field.value}
-                                        >
-                                          <FormControl>
-                                            <SelectTrigger>
-                                              <SelectValue>
-                                                {quickSelectedValues.employmentTypes ?? field.value}
-                                              </SelectValue>
-                                            </SelectTrigger>
-                                          </FormControl>
-                                          <SelectContent>
-                                            {employmentTypes.map((d) => (
-                                              <SelectItem key={d.id} value={d.name}>
-                                                {d.name}
-                                              </SelectItem>
-                                            ))}
-                                          </SelectContent>
-                                        </Select>
-                                      </FormItem>
-                                    )}
-                                  />
-                                  <FormField
-                                    control={form.control}
-                                    name="visaRequired"
-                                    render={({ field }) => (
-                                      <FormItem>
-                                        <FormLabel>Do you need a visa?</FormLabel>
-                                        <Select
-                                          value={
-                                            field.value === undefined
-                                              ? ""
-                                              : field.value
-                                                ? "yes"
-                                                : "no"
-                                          }
-                                          onValueChange={(value) => field.onChange(value === "yes")}
-                                        >
-                                          <FormControl>
-                                            <SelectTrigger>
-                                              <SelectValue placeholder="Select visa requirement" />
-                                            </SelectTrigger>
-                                          </FormControl>
-                                          <SelectContent>
-                                            <SelectItem value="yes">Yes</SelectItem>
-                                            <SelectItem value="no">No</SelectItem>
-                                          </SelectContent>
-                                        </Select>
-                                      </FormItem>
-                                    )}
-                                  />
-                                  <FormField
-                                    control={form.control}
-                                    name="staffEntryType"
-                                    render={({ field }) => (
-                                      <FormItem>
-                                        <FormLabel>Staff Category</FormLabel>
-                                        <Select onValueChange={field.onChange} value={field.value}>
-                                          <FormControl>
-                                            <SelectTrigger>
-                                              <SelectValue />
-                                            </SelectTrigger>
-                                          </FormControl>
-                                          <SelectContent>
-                                            <SelectItem value="New Employee">
-                                              New employee
-                                            </SelectItem>
-                                            <SelectItem value="Existing Employee">
-                                              Existing employee
-                                            </SelectItem>
-                                          </SelectContent>
-                                        </Select>
-                                        <FormMessage />
-                                      </FormItem>
-                                    )}
-                                  />
-                                  <FormField
-                                    control={form.control}
-                                    name="startDate"
-                                    render={({ field }) => (
-                                      <FormItem>
-                                        <FormLabel>VIA Start Date</FormLabel>
-                                        <FormControl>
-                                          <Input type="date" {...field} />
-                                        </FormControl>
-                                        <FormMessage />
-                                      </FormItem>
-                                    )}
-                                  />
-                                  <FormField
-                                    control={form.control}
-                                    name="lineManagerId"
-                                    render={({ field }) => (
-                                      <FormItem>
-                                        <FormLabel>Supervisor</FormLabel>
-                                        <FormControl>
-                                          <SearchableSelect
-                                            onValueChange={field.onChange}
-                                            defaultValue={field.value as string}
-                                            placeholder={"None"}
-                                            options={[
-                                              { value: "none", label: "None" },
-                                              ...allEmployees.map((d) => ({
-                                                value: d.id,
-                                                label: `${d.preferredName} · ${d.employeeNumber}`,
-                                                keywords: [d.legalName, d.workEmail, d.position],
-                                              })),
-                                            ]}
-                                          />
-                                        </FormControl>
-                                      </FormItem>
-                                    )}
-                                  />
-                                  <FormField
-                                    control={form.control}
-                                    name="projectId"
-                                    render={({ field }) => (
-                                      <FormItem>
-                                        <FormLabel>Project</FormLabel>
-                                        <FormControl>
-                                          <SearchableSelect
-                                            value={
-                                              quickSelectedValues.projects ?? field.value ?? ""
+                                    {quickAddCollection && (
+                                      <div className="mt-4 flex flex-col gap-2 rounded-lg border bg-background p-3 sm:flex-row sm:items-end">
+                                        <div className="flex-1 space-y-1.5">
+                                          <Label htmlFor="quick-add-employment-option">
+                                            New {quickAddLabels[quickAddCollection]}
+                                          </Label>
+                                          <Input
+                                            id="quick-add-employment-option"
+                                            value={quickAddName}
+                                            disabled={quickAddBusy}
+                                            autoFocus
+                                            onChange={(event) =>
+                                              setQuickAddName(event.target.value)
                                             }
+                                            onKeyDown={(event) => {
+                                              if (event.key === "Enter") {
+                                                event.preventDefault();
+                                                void createEmploymentOption();
+                                              }
+                                            }}
+                                          />
+                                        </div>
+                                        {quickAddCollection === "projects" && (
+                                          <div className="space-y-1.5">
+                                            <Label htmlFor="quick-project-start">
+                                              Project start date *
+                                            </Label>
+                                            <Input
+                                              id="quick-project-start"
+                                              type="date"
+                                              value={quickProjectStartDate}
+                                              disabled={quickAddBusy}
+                                              onChange={(event) =>
+                                                setQuickProjectStartDate(event.target.value)
+                                              }
+                                            />
+                                          </div>
+                                        )}
+                                        <div className="flex gap-2">
+                                          <Button
+                                            type="button"
+                                            variant="ghost"
+                                            disabled={quickAddBusy}
+                                            onClick={() => setQuickAddCollection(null)}
+                                          >
+                                            Cancel
+                                          </Button>
+                                          <Button
+                                            type="button"
+                                            disabled={
+                                              quickAddBusy ||
+                                              !quickAddName.trim() ||
+                                              (quickAddCollection === "projects" &&
+                                                !quickProjectStartDate)
+                                            }
+                                            onClick={() => createEmploymentOption()}
+                                          >
+                                            {quickAddBusy ? "Adding..." : "Add and select"}
+                                          </Button>
+                                        </div>
+                                      </div>
+                                    )}
+                                  </div>
+                                  <div className="grid grid-cols-2 gap-4">
+                                    <FormField
+                                      control={form.control}
+                                      name="department"
+                                      render={({ field }) => (
+                                        <FormItem>
+                                          <FormLabel>Department</FormLabel>
+                                          <Select
+                                            disabled={quickAddBusy}
                                             onValueChange={(value) => {
+                                              if (!value) return;
                                               setQuickSelectedValues((current) => ({
                                                 ...current,
-                                                projects: undefined,
+                                                departments: undefined,
+                                              }));
+                                              field.onChange(value);
+                                              clearIncompatiblePosition(
+                                                departments.find((record) => record.name === value),
+                                              );
+                                            }}
+                                            value={quickSelectedValues.departments ?? field.value}
+                                          >
+                                            <FormControl>
+                                              <SelectTrigger>
+                                                <SelectValue>
+                                                  {quickSelectedValues.departments ?? field.value}
+                                                </SelectValue>
+                                              </SelectTrigger>
+                                            </FormControl>
+                                            <SelectContent>
+                                              {departments.filter(isEmploymentOption).map((d) => (
+                                                <SelectItem key={d.id} value={d.name}>
+                                                  {d.name}
+                                                </SelectItem>
+                                              ))}
+                                            </SelectContent>
+                                          </Select>
+                                        </FormItem>
+                                      )}
+                                    />
+                                    <FormField
+                                      control={form.control}
+                                      name="position"
+                                      render={({ field }) => (
+                                        <FormItem>
+                                          <FormLabel>Position</FormLabel>
+                                          <Select
+                                            disabled={quickAddBusy || !availablePositions.length}
+                                            onValueChange={(value) => {
+                                              if (!value) return;
+                                              setQuickSelectedValues((current) => ({
+                                                ...current,
+                                                positions: undefined,
                                               }));
                                               field.onChange(value);
                                             }}
-                                            placeholder="None"
-                                            options={[
-                                              { value: "none", label: "None" },
-                                              ...projects.map((project) => ({
-                                                value: project.id,
-                                                label: project.name,
-                                              })),
-                                            ]}
-                                          />
-                                        </FormControl>
-                                      </FormItem>
-                                    )}
-                                  />
-                                </div>
-
-                                <div className="pt-4 border-t">
-                                  <FormField
-                                    control={form.control}
-                                    name="effectiveDate"
-                                    render={({ field }) => (
-                                      <FormItem>
-                                        <FormLabel>Effective Date *</FormLabel>
-                                        <FormControl>
-                                          <Input type="date" {...field} />
-                                        </FormControl>
-                                        <FormMessage />
-                                      </FormItem>
-                                    )}
-                                  />
-                                  <FormField
-                                    control={form.control}
-                                    name="reason"
-                                    render={({ field }) => (
-                                      <ChangeNote
-                                        required={employmentReasonRequired(
-                                          Object.keys(employmentFormChanges(form.watch())),
-                                          employee.employmentConfirmationStatus,
-                                        )}
-                                      >
-                                        <FormItem className="mt-4">
-                                          <FormLabel>
-                                            {employmentReasonRequired(
-                                              Object.keys(employmentFormChanges(form.watch())),
-                                              employee.employmentConfirmationStatus,
-                                            )
-                                              ? "Reason for change *"
-                                              : "Note (optional)"}
-                                          </FormLabel>
+                                            value={quickSelectedValues.positions ?? field.value}
+                                          >
+                                            <FormControl>
+                                              <SelectTrigger
+                                                aria-invalid={!!(field.value && positionIssue)}
+                                              >
+                                                <SelectValue
+                                                  placeholder={
+                                                    selectedDepartment
+                                                      ? "Select position"
+                                                      : "Choose a department first"
+                                                  }
+                                                >
+                                                  {quickSelectedValues.positions ?? field.value}
+                                                </SelectValue>
+                                              </SelectTrigger>
+                                            </FormControl>
+                                            <SelectContent>
+                                              {availablePositions.map((d) => (
+                                                <SelectItem key={d.id} value={d.name}>
+                                                  {d.name}
+                                                </SelectItem>
+                                              ))}
+                                            </SelectContent>
+                                          </Select>
+                                          {!!field.value && positionIssue ? (
+                                            <FormDescription
+                                              className="text-destructive"
+                                              role="alert"
+                                            >
+                                              {positionIssue}
+                                            </FormDescription>
+                                          ) : selectedDepartment && !availablePositions.length ? (
+                                            <FormDescription>
+                                              No active positions are available for{" "}
+                                              {selectedDepartment.name}.
+                                            </FormDescription>
+                                          ) : null}
+                                          <FormMessage />
+                                        </FormItem>
+                                      )}
+                                    />
+                                    <FormField
+                                      control={form.control}
+                                      name="grade"
+                                      render={({ field }) => (
+                                        <FormItem>
+                                          <FormLabel>Grade</FormLabel>
+                                          <Select
+                                            onValueChange={(value) => {
+                                              if (!value) return;
+                                              setQuickSelectedValues((current) => ({
+                                                ...current,
+                                                grades: undefined,
+                                              }));
+                                              field.onChange(value);
+                                            }}
+                                            value={quickSelectedValues.grades ?? field.value ?? ""}
+                                          >
+                                            <FormControl>
+                                              <SelectTrigger>
+                                                <SelectValue placeholder="None">
+                                                  {quickSelectedValues.grades ?? field.value}
+                                                </SelectValue>
+                                              </SelectTrigger>
+                                            </FormControl>
+                                            <SelectContent>
+                                              <SelectItem value="none">None</SelectItem>
+                                              {grades.map((d) => (
+                                                <SelectItem key={d.id} value={d.name}>
+                                                  {d.name}
+                                                </SelectItem>
+                                              ))}
+                                            </SelectContent>
+                                          </Select>
+                                        </FormItem>
+                                      )}
+                                    />
+                                    <FormField
+                                      control={form.control}
+                                      name="location"
+                                      render={({ field }) => (
+                                        <FormItem>
+                                          <FormLabel>Location</FormLabel>
+                                          <Select
+                                            onValueChange={(value) => {
+                                              if (!value) return;
+                                              setQuickSelectedValues((current) => ({
+                                                ...current,
+                                                locations: undefined,
+                                              }));
+                                              field.onChange(value);
+                                            }}
+                                            value={quickSelectedValues.locations ?? field.value}
+                                          >
+                                            <FormControl>
+                                              <SelectTrigger>
+                                                <SelectValue>
+                                                  {quickSelectedValues.locations ?? field.value}
+                                                </SelectValue>
+                                              </SelectTrigger>
+                                            </FormControl>
+                                            <SelectContent>
+                                              {locations.map((d) => (
+                                                <SelectItem key={d.id} value={d.name}>
+                                                  {d.name}
+                                                </SelectItem>
+                                              ))}
+                                            </SelectContent>
+                                          </Select>
+                                        </FormItem>
+                                      )}
+                                    />
+                                    <FormField
+                                      control={form.control}
+                                      name="employmentType"
+                                      render={({ field }) => (
+                                        <FormItem>
+                                          <FormLabel>Employment Type</FormLabel>
+                                          <Select
+                                            onValueChange={(value) => {
+                                              if (!value) return;
+                                              setQuickSelectedValues((current) => ({
+                                                ...current,
+                                                employmentTypes: undefined,
+                                              }));
+                                              field.onChange(value);
+                                            }}
+                                            value={
+                                              quickSelectedValues.employmentTypes ?? field.value
+                                            }
+                                          >
+                                            <FormControl>
+                                              <SelectTrigger>
+                                                <SelectValue>
+                                                  {quickSelectedValues.employmentTypes ??
+                                                    field.value}
+                                                </SelectValue>
+                                              </SelectTrigger>
+                                            </FormControl>
+                                            <SelectContent>
+                                              {employmentTypes.map((d) => (
+                                                <SelectItem key={d.id} value={d.name}>
+                                                  {d.name}
+                                                </SelectItem>
+                                              ))}
+                                            </SelectContent>
+                                          </Select>
+                                        </FormItem>
+                                      )}
+                                    />
+                                    <FormField
+                                      control={form.control}
+                                      name="visaRequired"
+                                      render={({ field }) => (
+                                        <FormItem>
+                                          <FormLabel>Do you need a visa?</FormLabel>
+                                          <Select
+                                            value={
+                                              field.value === undefined
+                                                ? ""
+                                                : field.value
+                                                  ? "yes"
+                                                  : "no"
+                                            }
+                                            onValueChange={(value) =>
+                                              field.onChange(value === "yes")
+                                            }
+                                          >
+                                            <FormControl>
+                                              <SelectTrigger>
+                                                <SelectValue placeholder="Select visa requirement" />
+                                              </SelectTrigger>
+                                            </FormControl>
+                                            <SelectContent>
+                                              <SelectItem value="yes">Yes</SelectItem>
+                                              <SelectItem value="no">No</SelectItem>
+                                            </SelectContent>
+                                          </Select>
+                                        </FormItem>
+                                      )}
+                                    />
+                                    <FormField
+                                      control={form.control}
+                                      name="staffEntryType"
+                                      render={({ field }) => (
+                                        <FormItem>
+                                          <FormLabel>Staff Category</FormLabel>
+                                          <Select
+                                            onValueChange={field.onChange}
+                                            value={field.value}
+                                          >
+                                            <FormControl>
+                                              <SelectTrigger>
+                                                <SelectValue />
+                                              </SelectTrigger>
+                                            </FormControl>
+                                            <SelectContent>
+                                              <SelectItem value="New Employee">
+                                                New employee
+                                              </SelectItem>
+                                              <SelectItem value="Existing Employee">
+                                                Existing employee
+                                              </SelectItem>
+                                            </SelectContent>
+                                          </Select>
+                                          <FormMessage />
+                                        </FormItem>
+                                      )}
+                                    />
+                                    <FormField
+                                      control={form.control}
+                                      name="startDate"
+                                      render={({ field }) => (
+                                        <FormItem>
+                                          <FormLabel>VIA Start Date</FormLabel>
                                           <FormControl>
-                                            <Textarea
-                                              placeholder="Add context if needed"
-                                              {...field}
-                                            />
+                                            <Input type="date" {...field} />
                                           </FormControl>
                                           <FormMessage />
                                         </FormItem>
-                                      </ChangeNote>
-                                    )}
-                                  />
-                                </div>
+                                      )}
+                                    />
+                                    <FormField
+                                      control={form.control}
+                                      name="lineManagerId"
+                                      render={({ field }) => (
+                                        <FormItem>
+                                          <FormLabel>Supervisor</FormLabel>
+                                          <FormControl>
+                                            <SearchableSelect
+                                              onValueChange={field.onChange}
+                                              defaultValue={field.value as string}
+                                              placeholder={"None"}
+                                              options={[
+                                                { value: "none", label: "None" },
+                                                ...allEmployees.map((d) => ({
+                                                  value: d.id,
+                                                  label: `${d.preferredName} · ${d.employeeNumber}`,
+                                                  keywords: [d.legalName, d.workEmail, d.position],
+                                                })),
+                                              ]}
+                                            />
+                                          </FormControl>
+                                        </FormItem>
+                                      )}
+                                    />
+                                    <FormField
+                                      control={form.control}
+                                      name="projectId"
+                                      render={({ field }) => (
+                                        <FormItem>
+                                          <FormLabel>Project</FormLabel>
+                                          <FormControl>
+                                            <SearchableSelect
+                                              value={
+                                                quickSelectedValues.projects ?? field.value ?? ""
+                                              }
+                                              onValueChange={(value) => {
+                                                setQuickSelectedValues((current) => ({
+                                                  ...current,
+                                                  projects: undefined,
+                                                }));
+                                                field.onChange(value);
+                                              }}
+                                              placeholder="None"
+                                              options={[
+                                                { value: "none", label: "None" },
+                                                ...projects.map((project) => ({
+                                                  value: project.id,
+                                                  label: project.name,
+                                                })),
+                                              ]}
+                                            />
+                                          </FormControl>
+                                        </FormItem>
+                                      )}
+                                    />
+                                  </div>
 
-                                <DialogFooter>
-                                  <Button
-                                    type="button"
-                                    variant="outline"
-                                    onClick={() => setIsEditOpen(false)}
-                                  >
-                                    Cancel
-                                  </Button>
-                                  <Button
-                                    type="submit"
-                                    disabled={quickAddBusy || form.formState.isSubmitting}
-                                  >
-                                    Save Changes
-                                  </Button>
-                                </DialogFooter>
-                              </SafeForm>
-                            </Form>
-                          </DialogContent>
-                        </Dialog>
-                      )}
+                                  <div className="pt-4 border-t">
+                                    <FormField
+                                      control={form.control}
+                                      name="effectiveDate"
+                                      render={({ field }) => (
+                                        <FormItem>
+                                          <FormLabel>Effective Date *</FormLabel>
+                                          <FormControl>
+                                            <Input type="date" {...field} />
+                                          </FormControl>
+                                          <FormMessage />
+                                        </FormItem>
+                                      )}
+                                    />
+                                    <FormField
+                                      control={form.control}
+                                      name="reason"
+                                      render={({ field }) => (
+                                        <ChangeNote
+                                          required={employmentReasonRequired(
+                                            Object.keys(employmentFormChanges(form.watch())),
+                                            employee.employmentConfirmationStatus,
+                                          )}
+                                        >
+                                          <FormItem className="mt-4">
+                                            <FormLabel>
+                                              {employmentReasonRequired(
+                                                Object.keys(employmentFormChanges(form.watch())),
+                                                employee.employmentConfirmationStatus,
+                                              )
+                                                ? "Reason for change *"
+                                                : "Note (optional)"}
+                                            </FormLabel>
+                                            <FormControl>
+                                              <Textarea
+                                                placeholder="Add context if needed"
+                                                {...field}
+                                              />
+                                            </FormControl>
+                                            <FormMessage />
+                                          </FormItem>
+                                        </ChangeNote>
+                                      )}
+                                    />
+                                  </div>
+
+                                  <DialogFooter>
+                                    <Button
+                                      type="button"
+                                      variant="outline"
+                                      onClick={() => setIsEditOpen(false)}
+                                    >
+                                      Cancel
+                                    </Button>
+                                    <Button
+                                      type="submit"
+                                      disabled={
+                                        quickAddBusy ||
+                                        form.formState.isSubmitting ||
+                                        !!positionIssue
+                                      }
+                                    >
+                                      Save Changes
+                                    </Button>
+                                  </DialogFooter>
+                                </SafeForm>
+                              </Form>
+                            </DialogContent>
+                          </Dialog>
+                        )}
                     </CardHeader>
                     <CardContent className="space-y-4">
                       <div className="grid grid-cols-2 gap-4 text-sm">

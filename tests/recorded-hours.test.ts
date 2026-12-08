@@ -1,10 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  clockedAttendanceMinutes,
   recordedAttendanceHours,
   recordedDailyHours,
   recordedWorkingHours,
 } from "../src/lib/data/recorded-hours.ts";
+import { formatWorkedMinutes } from "../src/lib/data/live-attendance.ts";
 import {
   ordinaryAttendanceHours,
   flexibleOfficeSchedule,
@@ -37,6 +39,23 @@ test("partial, overnight and incomplete records do not gain an invented break ho
   assert.equal(recordedAttendanceHours({ clockInAt: "2026-10-01T08:30:00Z" }), 0);
   assert.equal(recordedAttendanceHours({ clockInAt: "invalid", clockOutAt: "invalid" }), 0);
   assert.equal(recordedAttendanceHours(null), 0);
+});
+
+test("attendance shows the whole punch interval, not net work or approved credit", () => {
+  const record = {
+    clockIn: "07:53",
+    clockOut: "16:48",
+    breakMinutes: 60,
+    calculatedHours: 7.92,
+    creditedHours: 9,
+  };
+  const clocked = clockedAttendanceMinutes(record);
+  assert.equal(clocked, 535);
+  assert.equal(formatWorkedMinutes(clocked!), "8 hr 55 min");
+  assert.equal(clockedAttendanceMinutes({ ...record, clockOut: "16:53" }), 540);
+  assert.equal(clockedAttendanceMinutes({ ...record, clockOut: undefined }), null);
+  assert.equal(clockedAttendanceMinutes({ ...record, clockOut: "invalid" }), null);
+  assert.equal(clockedAttendanceMinutes({ clockIn: "22:00", clockOut: "07:00" }), 540);
 });
 
 test("timesheet work uses stored net hours while attendance retains elapsed presence", () => {

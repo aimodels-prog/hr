@@ -1534,6 +1534,7 @@ export async function decideGoalInDatabase(
   decision: "approve" | "return" | "complete",
   feedback: string | undefined,
   actor: AuditActorContext,
+  expectedVersion?: number,
 ) {
   const db = getDatabaseClient();
   await db.transaction(async (tx) => {
@@ -1558,6 +1559,8 @@ export async function decideGoalInDatabase(
       .for("update")
       .limit(1);
     if (!goal) throw new Error("Objective not found.");
+    if (expectedVersion !== undefined && goal.recordVersion !== expectedVersion)
+      throw new Error("This objective changed. Refresh and review it again.");
     await requireSelfOrManager(tx, org, goal.employeeId, actor);
     if (actor.employeeId === goal.employeeId)
       throw new Error("You cannot approve your own objective.");

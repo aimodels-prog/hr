@@ -1,4 +1,7 @@
 import "@tanstack/react-start/server-only";
+import { STANDARD_WORKDAY_HOURS } from "../../data/working-hours.ts";
+import { verifyDelegatedApproval, type DelegatedApproval } from "../../data/delegated-approval.ts";
+import { delegatedReviewer } from "./delegated-approval.repository.server.ts";
 import { validateSupervisorAccount } from "./supervisor-access.repository.server.ts";
 import { organisationLeaveYear } from "./leave-year.repository.server.ts";
 
@@ -209,7 +212,7 @@ export async function createOvertimeClaimInDatabase(
           eq(overtimeClaims.employeeId, input.employeeId),
           eq(overtimeClaims.date, input.date),
           sql`${overtimeClaims.archivedAt} IS NULL`,
-          sql`${overtimeClaims.status} NOT IN ('Rejected','Corrected')`,
+          sql`${overtimeClaims.status} NOT IN ('Rejected','Corrected','Cancelled')`,
         ),
       )
       .limit(1);
@@ -242,7 +245,7 @@ export async function createOvertimeClaimInDatabase(
       .from(timesheetSettings)
       .where(eq(timesheetSettings.organisationId, organisationId))
       .limit(1);
-    const standardHours = Number(settings?.standardDailyHours ?? 8);
+    const standardHours = Number(settings?.standardDailyHours ?? STANDARD_WORKDAY_HOURS);
     const dailyLimit = Number(settings?.overtimeMaxDailyHours ?? 4);
     const weeklyLimit = Number(settings?.overtimeMaxWeeklyHours ?? 12);
     const monthlyLimit = Number(settings?.overtimeMaxMonthlyHours ?? 40);
@@ -259,7 +262,7 @@ export async function createOvertimeClaimInDatabase(
           eq(overtimeClaims.organisationId, organisationId),
           eq(overtimeClaims.employeeId, input.employeeId),
           sql`${overtimeClaims.archivedAt} IS NULL`,
-          sql`${overtimeClaims.status} NOT IN ('Rejected','Corrected')`,
+          sql`${overtimeClaims.status} NOT IN ('Rejected','Corrected','Cancelled')`,
         ),
       );
     if (Number(periodTotals?.weekly ?? 0) + input.hours > weeklyLimit)
@@ -392,6 +395,8 @@ export async function decideOvertimeClaimInDatabase(
   decision: "approve" | "reject",
   notes: string | undefined,
   actor: AuditActorContext,
+  override?: DelegatedApproval,
+  expectedVersion?: number,
 ): Promise<void> {
   const db = getDatabaseClient();
   await db.transaction(async (tx) => {
@@ -403,7 +408,9 @@ export async function decideOvertimeClaimInDatabase(
       .from(overtimeClaims)
       .where(and(eq(overtimeClaims.organisationId, organisationId), eq(overtimeClaims.id, claimId)))
       .limit(1);
-    if (!claim) throw new Error("Overtime claim not found.");
+    if (!claim || claim.archivedAt) throw new Error("Overtime claim not found.");
+    if (expectedVersion !== undefined && claim.recordVersion !== expectedVersion)
+      throw new Error("The overtime request changed. Refresh and review it again.");
     const [employee] = await tx
       .select({ lineManagerId: employees.lineManagerId })
       .from(employees)
@@ -428,13 +435,33 @@ export async function decideOvertimeClaimInDatabase(
       Boolean(actor.employeeId) && actor.employeeId === employee?.lineManagerId;
     const hrStandIn =
       manager && !preAuthorisation && actor.activeRole === "HR" && assignedSupervisor;
+    const delegated = verifyDelegatedApproval({
+      role: actor.activeRole,
+      override,
+      comment: notes,
+      recordVersion: claim.recordVersion,
+      pending: manager || hr,
+      self: claim.employeeId === actor.employeeId || claim.createdBy === actor.userId,
+    });
+    const represented =
+      assignedReviewer?.employeeId ?? (manager ? employee?.lineManagerId : undefined);
+    const onBehalfOf = delegated
+      ? await delegatedReviewer(
+          tx,
+          organisationId,
+          manager && !assignedReviewer ? "Line Manager" : "HR",
+          represented,
+          manager,
+        )
+      : undefined;
     if (
-      (manager &&
+      !delegated &&
+      ((manager &&
         (assignedReviewer
           ? !independentReview
           : !["Line Manager", "HR"].includes(actor.activeRole ?? "") || !assignedSupervisor)) ||
-      (hr && (assignedReviewer ? !independentReview : actor.activeRole !== "HR")) ||
-      (!manager && !hr)
+        (hr && (assignedReviewer ? !independentReview : actor.activeRole !== "HR")) ||
+        (!manager && !hr))
     )
       throw new Error("You are not the assigned overtime approver.");
     if (actor.employeeId === claim.employeeId)
@@ -447,7 +474,7 @@ export async function decideOvertimeClaimInDatabase(
         : preAuthorisation
           ? "Pre-authorised"
           : manager
-            ? independentReview || hrStandIn
+            ? independentReview || hrStandIn || (delegated && Boolean(assignedReviewer))
               ? "Approved"
               : "Pending HR"
             : "Approved";
@@ -473,7 +500,8 @@ export async function decideOvertimeClaimInDatabase(
         .from(timesheetSettings)
         .where(eq(timesheetSettings.organisationId, organisationId))
         .limit(1);
-      toilDays = Number(claim.hours) / Number(settings?.standardDailyHours ?? 8);
+      toilDays =
+        Number(claim.hours) / Number(settings?.standardDailyHours ?? STANDARD_WORKDAY_HOURS);
       toilCreditedAt = new Date().toISOString();
     }
     await tx
@@ -553,7 +581,11 @@ export async function decideOvertimeClaimInDatabase(
       module: "overtime",
       entityType: "overtime-claim",
       entityId: claimId,
-      afterSummary: { status: next, ...(hrStandIn ? { hrStandIn: true } : {}) },
+      afterSummary: {
+        status: next,
+        ...(hrStandIn ? { hrStandIn: true } : {}),
+        ...(onBehalfOf ? { onBehalfOf } : {}),
+      },
       reason: notes?.trim() ?? `Overtime ${decision}d`,
       riskLevel: "High",
     } as typeof auditEvents.$inferInsert);
@@ -668,7 +700,7 @@ export async function confirmPlannedOvertimeInDatabase(
           eq(overtimeClaims.employeeId, claim.employeeId),
           sql`${overtimeClaims.id} <> ${claim.id}`,
           sql`${overtimeClaims.archivedAt} IS NULL`,
-          sql`${overtimeClaims.status} NOT IN ('Rejected','Corrected')`,
+          sql`${overtimeClaims.status} NOT IN ('Rejected','Corrected','Cancelled')`,
         ),
       );
     if (Number(otherTotals?.weekly ?? 0) + actualHours > weeklyLimit)

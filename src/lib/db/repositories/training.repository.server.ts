@@ -1,4 +1,6 @@
 import "@tanstack/react-start/server-only";
+import { verifyDelegatedApproval, type DelegatedApproval } from "../../data/delegated-approval.ts";
+import { delegatedReviewer } from "./delegated-approval.repository.server.ts";
 import { getReminderRules } from "./reminder-rules.repository.server.ts";
 import { trainingReminderThreshold } from "../../data/reminder-rules.ts";
 import { changeReason, trainingReasonRequired } from "../../data/change-reason-policy.ts";
@@ -891,14 +893,17 @@ export async function createTrainingRequestInDatabase(
 export async function decideTrainingRequestInDatabase(
   org: string,
   requestId: string,
-  stage: "Supervisor" | "HR",
+  stage: "Supervisor" | "HR" | null,
   decision: "Approve" | "Reject",
   comment: string,
   actor: AuditActorContext,
+  override?: DelegatedApproval,
+  expectedVersion?: number,
 ) {
   if (decision === "Reject" && comment.trim().length < 5)
     throw new Error("Record a reason for rejecting this request.");
-  comment = comment.trim() || "Training request approved";
+  const decisionComment = comment.trim();
+  comment = decisionComment || "Training request approved";
   const db = getDatabaseClient();
   await db.transaction(async (tx) => {
     const [request] = await tx
@@ -907,7 +912,10 @@ export async function decideTrainingRequestInDatabase(
       .where(and(eq(trainingRequests.organisationId, org), eq(trainingRequests.id, requestId)))
       .for("update")
       .limit(1);
-    if (!request) throw new Error("Training request not found.");
+    if (!request || request.archivedAt) throw new Error("Training request not found.");
+    if (expectedVersion !== undefined && request.recordVersion !== expectedVersion)
+      throw new Error("The training request changed. Refresh and review it again.");
+    stage ??= request.status === "Pending Supervisor" ? "Supervisor" : "HR";
     if (actor.employeeId === request.employeeId)
       throw new Error("You cannot approve your own training request.");
     const assignedReviewer = await assignedIndependentHrReviewer(
@@ -922,10 +930,39 @@ export async function decideTrainingRequestInDatabase(
       request.employeeId,
       assignedReviewer,
     );
-    if (stage === "HR" && (assignedReviewer ? !independentReview : activeRole(actor) !== "HR"))
+    const delegated = verifyDelegatedApproval({
+      role: actor.activeRole,
+      override,
+      comment: decisionComment,
+      recordVersion: request.recordVersion,
+      pending: ["Pending Supervisor", "Pending HR"].includes(request.status),
+      self: actor.employeeId === request.employeeId || actor.userId === request.createdBy,
+    });
+    const [person] =
+      delegated && stage === "Supervisor"
+        ? await tx
+            .select({ manager: employees.lineManagerId })
+            .from(employees)
+            .where(and(eq(employees.organisationId, org), eq(employees.id, request.employeeId)))
+            .limit(1)
+        : [];
+    const onBehalfOf = delegated
+      ? await delegatedReviewer(
+          tx,
+          org,
+          stage,
+          stage === "Supervisor" ? person?.manager : assignedReviewer?.employeeId,
+          stage === "Supervisor",
+        )
+      : undefined;
+    if (
+      stage === "HR" &&
+      !delegated &&
+      (assignedReviewer ? !independentReview : activeRole(actor) !== "HR")
+    )
       throw new Error("You are not the assigned training reviewer.");
     if (stage === "Supervisor") {
-      await assertManager(tx, org, request.employeeId, actor);
+      if (!delegated) await assertManager(tx, org, request.employeeId, actor);
       if (request.status !== "Pending Supervisor")
         throw new Error("This request is not awaiting supervisor review.");
     } else if (request.status !== "Pending HR")
@@ -994,7 +1031,7 @@ export async function decideTrainingRequestInDatabase(
       requestId,
       comment.trim(),
       { status: request.status },
-      { status },
+      { status, ...(onBehalfOf ? { onBehalfOf } : {}) },
     );
   });
 }
@@ -1004,6 +1041,7 @@ export async function withdrawTrainingRequestInDatabase(
   requestId: string,
   reason: string,
   actor: AuditActorContext,
+  expectedVersion?: number,
 ) {
   reason = reason.trim() || "Pending training request withdrawn by employee";
   const db = getDatabaseClient();
@@ -1011,7 +1049,13 @@ export async function withdrawTrainingRequestInDatabase(
     const [request] = await tx
       .select()
       .from(trainingRequests)
-      .where(and(eq(trainingRequests.organisationId, org), eq(trainingRequests.id, requestId)))
+      .where(
+        and(
+          eq(trainingRequests.organisationId, org),
+          eq(trainingRequests.id, requestId),
+          isNull(trainingRequests.archivedAt),
+        ),
+      )
       .for("update")
       .limit(1);
     if (
@@ -1020,6 +1064,8 @@ export async function withdrawTrainingRequestInDatabase(
       !["Pending Supervisor", "Pending HR"].includes(request.status)
     )
       throw new Error("Only the employee can withdraw their pending request.");
+    if (expectedVersion !== undefined && request.recordVersion !== expectedVersion)
+      throw new Error("This request has changed. Refresh and try again.");
     await tx
       .update(trainingRequests)
       .set({
@@ -1683,6 +1729,7 @@ export async function decideTrainingRecordInDatabase(
   decision: "Verify" | "Reject",
   reason: string,
   actor: AuditActorContext,
+  expectedVersion?: number,
 ) {
   if (decision === "Reject" && reason.trim().length < 5)
     throw new Error("Record a reason for rejecting this certificate.");
@@ -1695,7 +1742,9 @@ export async function decideTrainingRecordInDatabase(
       .where(and(eq(trainingRecords.organisationId, org), eq(trainingRecords.id, recordId)))
       .for("update")
       .limit(1);
-    if (!record) throw new Error("Training record not found.");
+    if (!record || record.archivedAt) throw new Error("Training record not found.");
+    if (expectedVersion !== undefined && record.recordVersion !== expectedVersion)
+      throw new Error("This certificate changed. Refresh and review it again.");
     const hrOwner = await employeeHasHrRole(org, record.employeeId, tx);
     const assignedReviewer = await assignedIndependentHrReviewer(
       org,

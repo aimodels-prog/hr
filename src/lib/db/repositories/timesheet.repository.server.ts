@@ -1,4 +1,6 @@
 import "@tanstack/react-start/server-only";
+import { verifyDelegatedApproval, type DelegatedApproval } from "../../data/delegated-approval.ts";
+import { delegatedReviewer } from "./delegated-approval.repository.server.ts";
 import { requireEmployeeSupervisor } from "./supervisor-access.repository.server.ts";
 import { syncWorkingHours } from "./working-hours.repository.server.ts";
 
@@ -16,7 +18,10 @@ import {
 import { employees, roles, userRoles, users } from "../schema/employee.ts";
 import { appSettings, organisations } from "../schema/organisation.ts";
 import { isAttendanceTracked, readAttendanceTracking } from "../../data/attendance-tracking.ts";
-import { recordedWorkingHours } from "../../data/recorded-hours.ts";
+import { timesheetAttendanceHours } from "../../data/recorded-hours.ts";
+import { STANDARD_WORKDAY_HOURS, STANDARD_WORKWEEK_HOURS } from "../../data/working-hours.ts";
+import type { DailyAttendanceReconciliation } from "../../data/timesheet-types.ts";
+import { summarizeTimesheetPeriod } from "../../data/timesheet-period-summary.ts";
 import { attendanceDayCredit } from "../../data/attendance-day-credit.ts";
 import { siteVisitEffectiveEndTime } from "../../data/site-visit.ts";
 import { effectiveDailyWorkHours } from "../../data/timesheet-work-hours.ts";
@@ -59,9 +64,9 @@ import {
 const DEFAULT_SETTINGS = {
   periodFrequency: "Monthly" as const,
   weeklyPeriodStartDay: 1,
-  standardDailyHours: 8,
+  standardDailyHours: STANDARD_WORKDAY_HOURS,
   submissionDeadlineDays: 2,
-  overtimeThresholdWeekly: 40,
+  overtimeThresholdWeekly: STANDARD_WORKWEEK_HOURS,
   allowCopyPreviousWeek: true,
   payrollLockBehaviour: "Manual by HR" as const,
   requireHrOvertimeVerification: true,
@@ -335,7 +340,7 @@ export async function submitTimesheetInDatabase(
       organisationId,
       sheet.employeeId,
       submissionPeriod,
-      Number(settings?.standardDailyHours ?? 8),
+      Number(settings?.standardDailyHours ?? STANDARD_WORKDAY_HOURS),
     );
     const snapshot = await buildTimesheetReconciliation(tx, organisationId, sheet);
     if (snapshot.timesheetWorkHours < expected)
@@ -426,6 +431,8 @@ export async function decideTimesheetInDatabase(
   decision: "approve" | "return",
   notes: string | undefined,
   actor: AuditActorContext,
+  override?: DelegatedApproval,
+  expectedVersion?: number,
 ): Promise<void> {
   const db = getDatabaseClient();
   await db.transaction(async (tx) => {
@@ -437,7 +444,9 @@ export async function decideTimesheetInDatabase(
       .from(timesheets)
       .where(and(eq(timesheets.organisationId, organisationId), eq(timesheets.id, timesheetId)))
       .limit(1);
-    if (!sheet) throw new Error("Timesheet not found.");
+    if (!sheet || sheet.archivedAt) throw new Error("Timesheet not found.");
+    if (expectedVersion !== undefined && sheet.recordVersion !== expectedVersion)
+      throw new Error("The timesheet changed. Refresh and review it again.");
     const [employee] = await tx
       .select({ lineManagerId: employees.lineManagerId })
       .from(employees)
@@ -462,12 +471,30 @@ export async function decideTimesheetInDatabase(
       actor.activeRole === "HR" &&
       actor.employeeId === employee?.lineManagerId &&
       actor.employeeId !== sheet.employeeId;
+    const delegated = verifyDelegatedApproval({
+      role: actor.activeRole,
+      override,
+      comment: notes,
+      recordVersion: sheet.recordVersion,
+      pending: manager || hr,
+      self: sheet.employeeId === actor.employeeId || sheet.createdBy === actor.userId,
+    });
+    const onBehalfOf = delegated
+      ? await delegatedReviewer(
+          tx,
+          organisationId,
+          manager ? "Line Manager" : "HR",
+          manager ? employee?.lineManagerId : assignedReviewer?.employeeId,
+          manager,
+        )
+      : undefined;
     if (
-      (manager &&
+      !delegated &&
+      ((manager &&
         !hrStandIn &&
         (actor.activeRole !== "Line Manager" || actor.employeeId !== employee?.lineManagerId)) ||
-      (hr && (assignedReviewer ? !independentReview : actor.activeRole !== "HR")) ||
-      (!manager && !hr)
+        (hr && (assignedReviewer ? !independentReview : actor.activeRole !== "HR")) ||
+        (!manager && !hr))
     )
       throw new Error("You are not the assigned timesheet approver.");
     if (decision === "return" && !notes?.trim())
@@ -503,7 +530,7 @@ export async function decideTimesheetInDatabase(
       organisationId,
       sheet.employeeId,
       approvalPeriod,
-      Number(settings?.standardDailyHours ?? 8),
+      Number(settings?.standardDailyHours ?? STANDARD_WORKDAY_HOURS),
     );
     if (decision === "approve" && reconciliation.timesheetWorkHours < absence.expectedWorkHours)
       throw new Error("The required work hours have changed. Return the timesheet for correction.");
@@ -691,6 +718,7 @@ export async function decideTimesheetInDatabase(
       afterSummary: {
         status: next,
         hrReviewRequired: next === "Pending HR",
+        ...(onBehalfOf ? { onBehalfOf } : {}),
         ...(hrStandIn ? { hrStandIn: true } : {}),
         decisionSnapshot,
       },
@@ -861,7 +889,11 @@ export async function listTimesheetSnapshotForActor(
         ),
       ),
     db
-      .select({ date: publicHolidays.holidayDate, locationId: publicHolidays.locationId })
+      .select({
+        date: publicHolidays.holidayDate,
+        locationId: publicHolidays.locationId,
+        creditedHours: publicHolidays.creditedHours,
+      })
       .from(publicHolidays)
       .where(
         and(
@@ -881,13 +913,22 @@ export async function listTimesheetSnapshotForActor(
         (date) => !person?.startDate || date >= person.startDate,
       ),
       dailyHours: Number(
-        settingsRow?.standardDailyHours ?? organisationSettings[0]?.standardDailyHours ?? 8,
+        settingsRow?.standardDailyHours ??
+          organisationSettings[0]?.standardDailyHours ??
+          STANDARD_WORKDAY_HOURS,
       ),
       workingDays: organisationSettings[0]?.workingDays ?? [1, 2, 3, 4, 5],
       holidays: new Set(
         holidayRows
           .filter((holiday) => !holiday.locationId || holiday.locationId === person?.locationId)
           .map((holiday) => holiday.date),
+      ),
+      holidayCredits: new Map(
+        holidayRows
+          .filter((holiday) => !holiday.locationId || holiday.locationId === person?.locationId)
+          .sort((a, b) => Number(Boolean(a.locationId)) - Number(Boolean(b.locationId)))
+          .filter((holiday) => holiday.creditedHours !== null)
+          .map((holiday) => [holiday.date, Number(holiday.creditedHours)]),
       ),
       leave: leaveRows
         .filter((leave) => leave.employeeId === item.employeeId)
@@ -1199,7 +1240,11 @@ async function absencesForPeriod(
     .limit(1);
   if (!employee) throw new Error("Employee not found.");
   const holidays = await tx
-    .select({ date: publicHolidays.holidayDate })
+    .select({
+      date: publicHolidays.holidayDate,
+      locationId: publicHolidays.locationId,
+      creditedHours: publicHolidays.creditedHours,
+    })
     .from(publicHolidays)
     .where(
       and(
@@ -1237,6 +1282,18 @@ async function absencesForPeriod(
     workingDays,
     dailyHours,
     holidays: holidaySet,
+    holidayCredits: new Map(
+      holidays
+        .sort(
+          (a: { locationId: string | null }, b: { locationId: string | null }) =>
+            Number(Boolean(a.locationId)) - Number(Boolean(b.locationId)),
+        )
+        .filter((item: { creditedHours: string | null }) => item.creditedHours !== null)
+        .map((item: { date: string; creditedHours: string }) => [
+          item.date,
+          Number(item.creditedHours),
+        ]),
+    ),
     leave,
   });
 }
@@ -1257,13 +1314,26 @@ async function buildTimesheetReconciliation(
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   tx: any,
   organisationId: string,
-  sheet: typeof timesheets.$inferSelect,
+  sheet: Pick<
+    typeof timesheets.$inferSelect,
+    "periodId" | "employeeId" | "attendanceDiscrepancyExplanations"
+  > & { id?: string },
+  knownPeriod?: typeof timesheetPeriods.$inferSelect,
 ) {
-  const [period] = await tx
-    .select()
-    .from(timesheetPeriods)
-    .where(eq(timesheetPeriods.id, sheet.periodId))
-    .limit(1);
+  const period: typeof timesheetPeriods.$inferSelect | undefined =
+    knownPeriod ??
+    (
+      await tx
+        .select()
+        .from(timesheetPeriods)
+        .where(
+          and(
+            eq(timesheetPeriods.id, sheet.periodId),
+            eq(timesheetPeriods.organisationId, organisationId),
+          ),
+        )
+        .limit(1)
+    )[0];
   if (!period) throw new Error("Timesheet period not found.");
   const [settings] = await tx
     .select()
@@ -1273,12 +1343,18 @@ async function buildTimesheetReconciliation(
   const toleranceHours = Number(
     settings?.attendanceVarianceToleranceHours ?? DEFAULT_SETTINGS.attendanceVarianceToleranceHours,
   );
-  const entries = (await tx
-    .select()
-    .from(timesheetEntries)
-    .where(eq(timesheetEntries.timesheetId, sheet.id))) as Array<
-    typeof timesheetEntries.$inferSelect
-  >;
+  const entries: (typeof timesheetEntries.$inferSelect)[] = sheet.id
+    ? await tx
+        .select()
+        .from(timesheetEntries)
+        .where(
+          and(
+            eq(timesheetEntries.timesheetId, sheet.id),
+            eq(timesheetEntries.organisationId, organisationId),
+            isNull(timesheetEntries.archivedAt),
+          ),
+        )
+    : [];
   const records = (await tx
     .select()
     .from(attendanceRecords)
@@ -1287,6 +1363,7 @@ async function buildTimesheetReconciliation(
         eq(attendanceRecords.organisationId, organisationId),
         eq(attendanceRecords.employeeId, sheet.employeeId),
         sql`${attendanceRecords.date} BETWEEN ${period.startDate} AND ${period.endDate}`,
+        isNull(attendanceRecords.archivedAt),
       ),
     )) as Array<typeof attendanceRecords.$inferSelect>;
   const approvedVisits = (await tx
@@ -1352,7 +1429,7 @@ async function buildTimesheetReconciliation(
   for (const entry of entries)
     if (!entry.isLeave && !entry.isHoliday)
       workByDate.set(entry.workDate, (workByDate.get(entry.workDate) ?? 0) + Number(entry.hours));
-  const standardDay = Number(settings?.standardDailyHours ?? 8);
+  const standardDay = Number(settings?.standardDailyHours ?? STANDARD_WORKDAY_HOURS);
   const recordByDate = new Map(
     applyOfficeCredits(
       records,
@@ -1368,14 +1445,6 @@ async function buildTimesheetReconciliation(
     })
     .from(appSettings)
     .where(eq(appSettings.organisationId, organisationId))
-    .limit(1);
-  const [attendancePolicy] = await tx
-    .select({
-      breakStart: attendancePolicies.breakStart,
-      breakMinutes: attendancePolicies.defaultBreakMinutes,
-    })
-    .from(attendancePolicies)
-    .where(eq(attendancePolicies.organisationId, organisationId))
     .limit(1);
   const tracking = readAttendanceTracking(trackingSettings?.additional);
   const approvedTravelDates = new Set<string>();
@@ -1401,15 +1470,15 @@ async function buildTimesheetReconciliation(
     organisationId,
     sheet.employeeId,
     period,
-    Number(settings?.standardDailyHours ?? 8),
+    standardDay,
   );
   const leaveByDate = new Map<string, number>();
   const holidayByDate = new Map<string, number>();
-  const remoteWorkDates = new Set<string>();
+  const remoteWorkHours = new Map<string, number>();
   for (const entry of absence.entries)
     for (const [date, hours] of Object.entries(entry.hours)) {
       if (entry.isRemoteWork) {
-        remoteWorkDates.add(date);
+        remoteWorkHours.set(date, (remoteWorkHours.get(date) ?? 0) + hours);
         continue;
       }
       const target = entry.isLeave ? leaveByDate : holidayByDate;
@@ -1421,7 +1490,7 @@ async function buildTimesheetReconciliation(
       ...recordByDate.keys(),
       ...leaveByDate.keys(),
       ...holidayByDate.keys(),
-      ...remoteWorkDates,
+      ...remoteWorkHours.keys(),
       ...officialVisitDates,
       ...paidAwayDates,
       ...approvedTravelDates,
@@ -1435,7 +1504,7 @@ async function buildTimesheetReconciliation(
         Boolean(record && (record.clockInAt || record.clockOutAt || record.officeExceptionLabel)) ||
         leaveByDate.has(date) ||
         holidayByDate.has(date) ||
-        remoteWorkDates.has(date) ||
+        remoteWorkHours.has(date) ||
         officialVisitDates.has(date) ||
         paidAwayDates.has(date) ||
         approvedTravelDates.has(date)
@@ -1454,7 +1523,7 @@ async function buildTimesheetReconciliation(
         leaveHours + holidayHours > 0 || record?.officeExceptionLabel
           ? Math.max(0, standardDay - leaveHours - holidayHours)
           : undefined;
-      const recordedHours = recordedWorkingHours(record, policyCreditLimit);
+      const recordedHours = timesheetAttendanceHours(record, policyCreditLimit);
       const visitsForDay = approvedVisits.filter((item) => item.date === date);
       const awayForDay = approvedAway.filter((item) => item.date === date);
       const dutyCredit = attendanceDayCredit({
@@ -1476,8 +1545,6 @@ async function buildTimesheetReconciliation(
               hourCycle: "h23",
             }).format(new Date(record.clockOutAt))
           : null,
-        breakStart: attendancePolicy?.breakStart,
-        breakMinutes: record?.breakMinutes ?? attendancePolicy?.breakMinutes ?? 0,
         approvedIntervals: nonWorking
           ? []
           : [
@@ -1513,6 +1580,10 @@ async function buildTimesheetReconciliation(
           nonWorking,
         ),
         attendanceHours,
+        Math.min(
+          Math.max(0, standardDay - leaveHours - holidayHours),
+          attendanceHours + (remoteWorkHours.get(date) ?? 0),
+        ),
       );
       const varianceHours =
         manualHours > 0 && completeAttendance
@@ -1532,13 +1603,13 @@ async function buildTimesheetReconciliation(
           (record.clockInAt || record.clockOutAt) &&
           (!record.clockInAt || !record.clockOutAt),
         );
-      const remoteWork = remoteWorkDates.has(date);
+      const remoteWork = remoteWorkHours.has(date);
       const tracked = !remoteWork && isAttendanceTracked(tracking, sheet.employeeId, date);
       const requiresExplanation =
         (tracked && !nonWorking && ((!record && !approvedDuty) || incomplete || projectVariance)) ||
         (nonWorking && (timesheetWorkHours > 0 || attendanceHours > 0 || incomplete));
       const explanation = explanations[date]?.trim();
-      const status = nonWorking
+      const status: DailyAttendanceReconciliation["status"] = nonWorking
         ? requiresExplanation
           ? "Variance"
           : holidayHours
@@ -1590,17 +1661,119 @@ async function buildTimesheetReconciliation(
         resolved: !requiresExplanation || Boolean(explanation && explanation.length >= 10),
       };
     });
+  const timesheetWorkHours = Number(
+    days.reduce((sum, item) => sum + item.timesheetWorkHours, 0).toFixed(2),
+  );
   return {
     generatedAt: new Date().toISOString(),
+    expectedWorkHours: absence.expectedWorkHours,
     toleranceHours,
     attendanceHours: Number(days.reduce((sum, item) => sum + item.attendanceHours, 0).toFixed(2)),
-    timesheetWorkHours: Number(
-      days.reduce((sum, item) => sum + item.timesheetWorkHours, 0).toFixed(2),
+    timesheetWorkHours,
+    periodSummary: summarizeTimesheetPeriod(
+      { days },
+      absence.entries,
+      standardDay,
+      timesheetWorkHours,
+      absence.expectedWorkHours,
     ),
     varianceHours: Number(days.reduce((sum, item) => sum + item.varianceHours, 0).toFixed(2)),
     unresolvedCount: days.filter((item) => !item.resolved).length,
     days,
   };
+}
+
+const liveTimesheetStatuses = new Set(["Draft", "Returned", "Pending Manager", "Pending HR"]);
+
+/** A bounded, read-only list/dashboard projection. Opening a preview never creates a draft. */
+export async function getOwnTimesheetPeriodSummaries(
+  organisationId: string,
+  periodIds: string[],
+  actor: AuditActorContext,
+) {
+  if (!actor.employeeId) throw new Error("An employee profile is required.");
+  if (!periodIds.length || periodIds.length > 6)
+    throw new Error("Choose up to six timesheet periods.");
+  const employeeId = actor.employeeId;
+  return getDatabaseClient().transaction(
+    async (tx) => {
+      const [periods, sheets] = await Promise.all([
+        tx
+          .select()
+          .from(timesheetPeriods)
+          .where(
+            and(
+              eq(timesheetPeriods.organisationId, organisationId),
+              inArray(timesheetPeriods.id, periodIds),
+              isNull(timesheetPeriods.archivedAt),
+            ),
+          ),
+        tx
+          .select()
+          .from(timesheets)
+          .where(
+            and(
+              eq(timesheets.organisationId, organisationId),
+              eq(timesheets.employeeId, employeeId),
+              inArray(timesheets.periodId, periodIds),
+              isNull(timesheets.archivedAt),
+            ),
+          ),
+      ]);
+      const sheetByPeriod = new Map(sheets.map((sheet) => [sheet.periodId, sheet]));
+      const results = [];
+      for (const period of periods) {
+        const sheet = sheetByPeriod.get(period.id);
+        const status = sheet?.status ?? "Not Started";
+        if (sheet && !liveTimesheetStatuses.has(status)) {
+          // Keep signed-off values; historical summary remains sourced from the approved snapshot.
+          results.push({ periodId: period.id, status, summary: null });
+        } else {
+          const { periodSummary } = await buildTimesheetReconciliation(
+            tx,
+            organisationId,
+            sheet ?? { periodId: period.id, employeeId, attendanceDiscrepancyExplanations: null },
+            period,
+          );
+          results.push({ periodId: period.id, status, summary: periodSummary });
+        }
+      }
+      return results;
+    },
+    { isolationLevel: "repeatable read", accessMode: "read only" },
+  );
+}
+
+/** A read-only view for the employee; approvals and payroll snapshots stay frozen. */
+export async function getOwnCurrentTimesheetReview(
+  organisationId: string,
+  timesheetId: string,
+  actor: AuditActorContext,
+) {
+  if (!actor.employeeId) throw new Error("An employee profile is required.");
+  return getDatabaseClient().transaction(
+    async (tx) => {
+      const [sheet] = await tx
+        .select()
+        .from(timesheets)
+        .where(
+          and(
+            eq(timesheets.organisationId, organisationId),
+            eq(timesheets.id, timesheetId),
+            eq(timesheets.employeeId, actor.employeeId!),
+            isNull(timesheets.archivedAt),
+          ),
+        )
+        .limit(1);
+      if (!sheet) throw new Error("This timesheet is not available to your account.");
+      if (!liveTimesheetStatuses.has(sheet.status)) return null;
+      return {
+        version: sheet.recordVersion,
+        reconciliation: await buildTimesheetReconciliation(tx, organisationId, sheet),
+      };
+    },
+    { isolationLevel: "repeatable read", accessMode: "read only" },
+  );
 }
 
 // Serialised per employee during creation: a legacy weekly sheet cannot be counted
@@ -2609,11 +2782,18 @@ export async function processTimesheetWorker(at = new Date()) {
         const previous = sheet.attendanceReconciliationSnapshot as Record<string, unknown> | null;
         const comparablePrevious = previous ? { ...previous, generatedAt: "" } : null;
         const comparableNext = { ...snapshot, generatedAt: "" };
-        if (JSON.stringify(comparablePrevious) === JSON.stringify(comparableNext)) continue;
+        if (
+          JSON.stringify(comparablePrevious) === JSON.stringify(comparableNext) &&
+          Number(sheet.totalHours) === snapshot.timesheetWorkHours &&
+          Number(sheet.expectedHours) === snapshot.expectedWorkHours
+        )
+          continue;
         await tx
           .update(timesheets)
           .set({
             attendanceReconciliationSnapshot: snapshot,
+            totalHours: String(snapshot.timesheetWorkHours),
+            expectedHours: String(snapshot.expectedWorkHours),
             updatedAt: new Date(),
             updatedBy: sheet.updatedBy,
           })

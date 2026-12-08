@@ -30,6 +30,7 @@ import { deleteObjectFile, saveObjectFile } from "../db/object-storage.server.ts
 import { ROLE_VALUES } from "../data/types.ts";
 import {
   decideEmployeeDocumentInDatabase,
+  fileOwnPendingHrDocumentsInDatabase,
   listEmployeeDocumentsForActor,
   readEmployeeDocumentInDatabase,
   removeFailedEmployeeDocumentUploadInDatabase,
@@ -943,6 +944,15 @@ export const decideEmployeeDocumentFn = createServerFn({ method: "POST" })
 const ReadEmployeeDocument = z
   .object({ actor: Actor, fileId: z.string().uuid(), reason: z.string().trim().min(3).max(500) })
   .strict();
+export const fileOwnPendingHrDocumentsFn = createServerFn({ method: "POST" })
+  .validator((input) =>
+    z.object({ actor: Actor, documentId: z.uuid().optional() }).strict().parse(input),
+  )
+  .handler(async ({ data }) => {
+    const { organisationId, actor } = await verify(data.actor);
+    return fileOwnPendingHrDocumentsInDatabase(organisationId, actor, data.documentId);
+  });
+
 export const readEmployeeDocumentFn = createServerFn({ method: "POST" })
   .validator((input) => ReadEmployeeDocument.parse(input))
   .handler(async ({ data }) => {

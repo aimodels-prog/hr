@@ -8,6 +8,7 @@ import {
   createLeaveRequestInDatabase,
   exportLeaveRequestsCsvInDatabase,
   listLeaveSnapshotForActor,
+  quoteAnnualFundingForOwnRequest,
   readLeaveAttachmentInDatabase,
   requestLeaveChangeInDatabase,
   rolloverLeaveBalancesInDatabase,
@@ -47,6 +48,30 @@ export const getLeaveSnapshotFn = createServerFn({ method: "GET" })
   .handler(async ({ data }) => {
     const verified = await verify(data.actor);
     return listLeaveSnapshotForActor(verified.organisationId, verified.actor);
+  });
+
+export const quoteAnnualLeaveFn = createServerFn({ method: "GET" })
+  .validator((input) =>
+    z
+      .object({
+        actor: Actor,
+        policyId: z.string().uuid(),
+        startDate: z.string().date(),
+        endDate: z.string().date(),
+      })
+      .strict()
+      .refine((row) => row.startDate <= row.endDate, "Choose valid leave dates.")
+      .parse(input),
+  )
+  .handler(async ({ data }) => {
+    const verified = await verify(data.actor);
+    return quoteAnnualFundingForOwnRequest(
+      verified.organisationId,
+      data.policyId,
+      data.startDate,
+      data.endDate,
+      verified.actor,
+    );
   });
 
 export const listLeaveAttendanceOverlapReviewsFn = createServerFn({ method: "POST" })
@@ -427,6 +452,7 @@ const DecideLeave = z
     requestId: z.string().uuid(),
     decision: z.enum(["approve", "decline"]),
     reason: z.string().trim().max(2000).optional(),
+    onBehalf: z.object({ recordVersion: z.number().int().positive() }).strict().optional(),
     specialAllocation: z
       .object({
         allocations: z
@@ -457,6 +483,7 @@ export const decideLeaveRequestFn = createServerFn({ method: "POST" })
       data.decision,
       data.reason,
       data.specialAllocation,
+      data.onBehalf,
     );
   });
 

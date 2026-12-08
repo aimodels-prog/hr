@@ -93,6 +93,7 @@ export const documentStatus = pgEnum("document_status", [
   "Valid",
   "Rejected",
   "Replaced",
+  "On file",
 ]);
 
 export const employeeDocuments = pgTable(
@@ -241,6 +242,7 @@ export const profileChangeRequestStatus = pgEnum("profile_change_request_status"
   "Pending",
   "Approved",
   "Rejected",
+  "Cancelled",
 ]);
 
 export const profileChangeRequests = pgTable(

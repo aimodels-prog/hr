@@ -4,7 +4,7 @@ import { and, eq, isNull, sql } from "drizzle-orm";
 
 import { getDatabaseClient } from "../client.ts";
 import { appSettings, organisations } from "../schema/organisation.ts";
-import { employees, users } from "../schema/employee.ts";
+import { employees, roles, userRoles, users } from "../schema/employee.ts";
 import { auditEvents } from "../schema/system.ts";
 import type { AuditActorContext } from "./master-data.repository.server.ts";
 import type { AppSettings } from "../../data/types.ts";
@@ -93,9 +93,60 @@ export async function saveAppSettings(
     }
     const previous = mapAppSettings(existing, existingOrg);
     const approvalRouting = parseApprovalRoutingSettings(settings.approvalRouting);
+    const previousRouting = parseApprovalRoutingSettings(previous.approvalRouting);
+    const selfApprover = approvalRouting.selfAttendanceApproverEmployeeId;
+    if (selfApprover !== previousRouting.selfAttendanceApproverEmployeeId) {
+      if (
+        actor.activeRole !== "Super Admin" ||
+        !actor.roles?.includes("Super Admin") ||
+        actor.roles.includes("HR") ||
+        !actor.employeeId ||
+        selfApprover === actor.employeeId
+      )
+        throw new Error("Only a separate Super Admin outside HR can change this exception.");
+      if (selfApprover) {
+        const memberships = await tx
+          .select({ userId: users.id, role: roles.code })
+          .from(employees)
+          .innerJoin(
+            users,
+            and(
+              eq(users.organisationId, orgId),
+              eq(users.employeeId, employees.id),
+              eq(users.status, "Active"),
+              isNull(users.archivedAt),
+            ),
+          )
+          .innerJoin(
+            userRoles,
+            and(eq(userRoles.organisationId, orgId), eq(userRoles.userId, users.id)),
+          )
+          .innerJoin(roles, and(eq(roles.id, userRoles.roleId), isNull(roles.archivedAt)))
+          .where(
+            and(
+              eq(employees.organisationId, orgId),
+              eq(employees.id, selfApprover),
+              eq(employees.status, "Active"),
+              isNull(employees.archivedAt),
+            ),
+          );
+        if (
+          !memberships.some(
+            (item) =>
+              item.role === "HR" &&
+              memberships.some(
+                (other) => other.userId === item.userId && other.role === "Super Admin",
+              ),
+          )
+        )
+          throw new Error(
+            "Choose an active account that already has both HR and Super Admin access.",
+          );
+      }
+    }
     const reviewerChanged =
       approvalRouting.hrOwnRequestReviewerEmployeeId !==
-      parseApprovalRoutingSettings(previous.approvalRouting).hrOwnRequestReviewerEmployeeId;
+      previousRouting.hrOwnRequestReviewerEmployeeId;
     if (reviewerChanged && !actor.roles?.includes("Super Admin"))
       throw new Error("Only Super Admin can assign the independent reviewer for HR requests.");
     if (reviewerChanged && actor.roles?.includes("HR"))

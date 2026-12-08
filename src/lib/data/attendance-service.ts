@@ -12,7 +12,7 @@ import { SettingsService, syncWorkingHoursCompatibilityCache } from "./settings-
 import { isAttendanceTracked, type AttendanceTrackingPolicy } from "./attendance-tracking.ts";
 import {
   attendanceBreakMinutes,
-  flexibleOfficeSchedule,
+  flexibleAttendanceSchedule as flexibleOfficeSchedule,
   VIA_OFFICE_SCHEDULE,
 } from "./office-schedule.ts";
 import type {
@@ -804,6 +804,7 @@ export class AttendanceService {
     >,
     context: ActorContext,
     recordId?: string,
+    expectedVersion?: number,
   ): Promise<AttendanceRecord> {
     const { saveAttendanceRecordFn } = await import("../server-functions/attendance.server.ts");
     const databaseId = await saveAttendanceRecordFn({
@@ -812,6 +813,7 @@ export class AttendanceService {
         ...(recordId
           ? { recordId: this.localAttendanceDatabaseId("attendanceRecords", recordId) }
           : {}),
+        ...(expectedVersion === undefined ? {} : { expectedVersion }),
         row: {
           employeeId: this.databaseId("employees", data.employeeId),
           date: data.date,
@@ -1226,7 +1228,7 @@ export class AttendanceService {
   getPolicy(): AttendancePolicy {
     const stored = this.policyRepo.getById(POLICY_ID);
     if (stored) return stored;
-    let standardDailyHours = 8;
+    let standardDailyHours: number = VIA_OFFICE_SCHEDULE.workingHours;
     try {
       standardDailyHours = new SettingsService().getAppSettingsSync().standardDailyHours;
     } catch {

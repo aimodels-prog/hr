@@ -724,6 +724,7 @@ export async function withdrawTravelRequestInDatabase(
   org: string,
   requestId: string,
   actor: AuditActorContext,
+  expectedVersion?: number,
 ) {
   const db = getDatabaseClient();
   await db.transaction(async (tx) => {
@@ -733,13 +734,27 @@ export async function withdrawTravelRequestInDatabase(
     const [request] = await tx
       .select()
       .from(travelRequests)
-      .where(and(eq(travelRequests.organisationId, org), eq(travelRequests.id, requestId)))
+      .where(
+        and(
+          eq(travelRequests.organisationId, org),
+          eq(travelRequests.id, requestId),
+          isNull(travelRequests.archivedAt),
+        ),
+      )
       .limit(1);
     if (!request || request.employeeId !== actor.employeeId)
       throw new Error("You can only withdraw your own travel request.");
+    if (
+      expectedVersion !== undefined &&
+      (request.recordVersion !== expectedVersion || request.status !== "Pending HR and Accounts")
+    )
+      throw new Error("This request has changed. Refresh and try again.");
     if (!["Pending HR and Accounts", "Pre-authorised"].includes(request.status))
       throw new Error("This trip can no longer be cancelled.");
-    if (request.startDate < (await organisationToday(tx, org)))
+    if (
+      request.status !== "Pending HR and Accounts" &&
+      request.startDate < (await organisationToday(tx, org))
+    )
       throw new Error("A trip that has already started needs HR assistance to cancel.");
     if (request.bookings.some((booking) => booking.status === "Confirmed"))
       throw new Error(
@@ -803,6 +818,7 @@ export async function decideTravelRequestInDatabase(
   decision: "approve" | "reject",
   reason: string | undefined,
   actor: AuditActorContext,
+  expectedVersion?: number,
 ) {
   const db = getDatabaseClient();
   await db.transaction(async (tx) => {
@@ -814,7 +830,9 @@ export async function decideTravelRequestInDatabase(
       .from(travelRequests)
       .where(and(eq(travelRequests.organisationId, org), eq(travelRequests.id, requestId)))
       .limit(1);
-    if (!request) throw new Error("Travel request not found.");
+    if (!request || request.archivedAt) throw new Error("Travel request not found.");
+    if (expectedVersion !== undefined && request.recordVersion !== expectedVersion)
+      throw new Error("This travel request changed. Refresh before recording the decision.");
     if (
       request.employeeId === actor.employeeId ||
       request.participants.some((p) => p.employeeId === actor.employeeId)
@@ -1437,6 +1455,7 @@ export async function closeTravelReimbursementInDatabase(
   decision: "close" | "reject",
   notes: string | undefined,
   actor: AuditActorContext,
+  expectedVersion?: number,
 ) {
   if (role(actor) !== "Accounts")
     throw new Error("Only Finance can settle or return reimbursements.");
@@ -1452,7 +1471,9 @@ export async function closeTravelReimbursementInDatabase(
       .from(travelRequests)
       .where(and(eq(travelRequests.organisationId, org), eq(travelRequests.id, requestId)))
       .limit(1);
-    if (!request) throw new Error("Travel request not found.");
+    if (!request || request.archivedAt) throw new Error("Travel request not found.");
+    if (expectedVersion !== undefined && request.recordVersion !== expectedVersion)
+      throw new Error("This travel reimbursement changed. Refresh and review it again.");
     if (
       request.employeeId === actor.employeeId ||
       request.participants.some((participant) => participant.employeeId === actor.employeeId)
@@ -1782,6 +1803,7 @@ export async function changeTravelBookingInDatabase(
     documentFileId?: string | undefined;
   },
   actor: AuditActorContext,
+  expectedVersion?: number,
 ) {
   return getDatabaseClient().transaction(async (tx) => {
     const [trip] = await tx
@@ -1801,6 +1823,8 @@ export async function changeTravelBookingInDatabase(
       ["Rejected", "Withdrawn", "Closed", "Pending Super Admin Closure"].includes(trip.status)
     )
       throw new Error("This trip is not open for booking changes.");
+    if (expectedVersion !== undefined && trip.recordVersion !== expectedVersion)
+      throw new Error("This travel arrangement changed. Refresh and review it again.");
     if (trip.endDate < (await organisationToday(tx, org)))
       throw new Error("Arrangements cannot be changed after the trip has ended.");
     if (
@@ -1947,7 +1971,10 @@ export async function changeTravelBookingInDatabase(
         title,
         message: `${trip.destination}, ${trip.startDate} to ${trip.endDate}. ${input.name ?? bookings.find((b) => b.id === input.bookingId)?.name ?? ""}`,
         key: `travel-booking-${trip.id}-${trip.recordVersion + 1}`,
-        path: `/staff/travel/${trip.id}#booking-${affectedBooking.id}`,
+        path:
+          input.action === "request"
+            ? `/staff/request-detail/Travel/${trip.id}#booking-${affectedBooking.id}`
+            : `/staff/travel/${trip.id}#booking-${affectedBooking.id}`,
       },
       actor.userId!,
     );

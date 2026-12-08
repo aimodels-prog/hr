@@ -2,9 +2,11 @@ import { useQuery } from "@tanstack/react-query";
 import { useCurrentUser } from "@/lib/auth";
 import { getWorkforceAnalyticsFn } from "@/lib/server-functions/workforce-analytics.server";
 import { WeeklyGoalCard } from "./weekly-goal-card";
+import { usePublicHolidays } from "@/components/attendance/use-public-holidays";
 
 export function WeeklyAttendanceOverview({ employeeId }: { employeeId: string }) {
   const user = useCurrentUser();
+  const holidays = usePublicHolidays();
   const query = useQuery({
     queryKey: [
       "workforce-analytics",
@@ -31,7 +33,15 @@ export function WeeklyAttendanceOverview({ employeeId }: { employeeId: string })
     retry: 2,
   });
 
-  if (query.data) return <WeeklyGoalCard data={query.data} employeeId={employeeId} />;
+  if (query.data)
+    return (
+      <WeeklyGoalCard
+        data={query.data}
+        employeeId={employeeId}
+        holidays={holidays.data ?? []}
+        employeeLocation={user.currentEmployee?.location}
+      />
+    );
   if (query.isError)
     return (
       <section

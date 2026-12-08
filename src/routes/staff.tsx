@@ -19,6 +19,8 @@ import { hydrateStaffModule } from "@/lib/data/staff-module-hydration";
 import { StaffPageBoundary } from "@/components/layout/staff-data-boundary";
 import { StaffDataContext } from "@/components/layout/staff-data-context";
 import { Button } from "@/components/ui/button";
+import { StaffProfileSearch } from "@/components/employees/staff-profile-search";
+import { ApprovalInboxShortcut } from "@/components/requests/approval-inbox-shortcut";
 
 export const Route = createFileRoute("/staff")({
   component: StaffLayout,
@@ -118,6 +120,10 @@ function StaffWorkspace({ actor }: { actor: ActorContext }) {
     currentEmployee?.employmentConfirmationStatus === "Changes Requested";
   const awaitingEmploymentConfirmation =
     currentEmployee?.employmentConfirmationStatus === "Pending HR Review";
+  const employmentNotSubmitted = currentEmployee?.employmentConfirmationStatus === "Not Submitted";
+  const employmentConfirmedForWork =
+    currentEmployee?.employmentConfirmationStatus === "Confirmed" &&
+    ["Active", "Probation", "Notice"].includes(currentEmployee.status);
 
   if (!settings && bootstrapError) {
     return (
@@ -147,6 +153,7 @@ function StaffWorkspace({ actor }: { actor: ActorContext }) {
               <div className="min-w-0 flex flex-1 flex-col">
                 <header className="sticky top-0 z-20 flex h-16 items-center gap-3 border-b border-border/60 bg-background/95 px-4 backdrop-blur-xl sm:px-6">
                   <SidebarTrigger className="h-9 w-9 rounded-lg border border-border bg-card shadow-sm" />
+                  <StaffProfileSearch />
 
                   <div className="ml-auto flex items-center gap-2">
                     {isDevelopmentPreview && (
@@ -154,6 +161,7 @@ function StaffWorkspace({ actor }: { actor: ActorContext }) {
                         <Sparkles className="h-3 w-3" /> Demo workspace
                       </div>
                     )}
+                    <ApprovalInboxShortcut />
                     <HelpShortcut />
                     <NotificationDrawer />
                     <DevRoleSwitcher />
@@ -167,14 +175,17 @@ function StaffWorkspace({ actor }: { actor: ActorContext }) {
                         {employmentChangesRequested
                           ? currentEmployee?.employmentReviewNote ||
                             "HR asked you to update your employment details."
-                          : awaitingEmploymentConfirmation &&
-                              currentEmployee?.profileSetupStatus === "Completed"
+                          : awaitingEmploymentConfirmation
                             ? "Your employment details are with HR for review."
-                            : "Finish your employee record to unlock leave and other requests."}
+                            : employmentNotSubmitted
+                              ? "HR needs to confirm your employment details before you can submit leave, travel, timesheets or overtime."
+                              : employmentConfirmedForWork
+                                ? "You can use your staff tools while you complete the remaining profile items."
+                                : "Complete the remaining items in your profile."}
                       </p>
                       <Button asChild size="sm" className="shrink-0">
                         <Link to="/staff/me/onboarding">
-                          {employmentChangesRequested ? "Review changes" : "Open profile"}
+                          {employmentChangesRequested ? "Review changes" : "Profile checklist"}
                         </Link>
                       </Button>
                     </div>

@@ -3,7 +3,7 @@ import { requirementApplies, type DocumentRequirement } from "./document-require
 type DocumentForChecklist = {
   type: string;
   requirementSnapshot: { id: string } | null;
-  status: "Pending Verification" | "Valid" | "Rejected" | "Replaced";
+  status: "Pending Verification" | "Valid" | "Rejected" | "Replaced" | "On file";
   expiryDate: string | null;
   dependantId: string | null;
   waiverReason: string | null;
@@ -25,7 +25,7 @@ export function missingRequiredDocuments(
       if (!matches) return false;
       if (document.waiverReason) return true;
       return (
-        ["Pending Verification", "Valid"].includes(document.status) &&
+        ["Pending Verification", "Valid", "On file"].includes(document.status) &&
         (!document.expiryDate || document.expiryDate >= today)
       );
     });

@@ -1,7 +1,7 @@
 import "@tanstack/react-start/server-only";
 import {
   attendanceBreakMinutes,
-  flexibleOfficeSchedule,
+  flexibleAttendanceSchedule as flexibleOfficeSchedule,
   VIA_OFFICE_SCHEDULE,
 } from "../../data/office-schedule.ts";
 import {
@@ -10,6 +10,7 @@ import {
 } from "../../data/terminal-punches.ts";
 import { isTimeAwayMachineReturn } from "../../data/time-away-return.ts";
 import { isFirstOfficeArrivalFromHomeVisit } from "../../data/site-visit.ts";
+import { protectsAttendanceFromAutomation } from "../../data/attendance-projection-policy.ts";
 
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 
@@ -372,7 +373,8 @@ async function projectDailyAttendance(
         .limit(1)
     : [];
   const canProjectAway =
-    !existing || ["Web", "Hardware Terminal", "Multiple Sources"].includes(existing.source);
+    !protectsAttendanceFromAutomation(existing) &&
+    (!existing || ["Web", "Hardware Terminal", "Multiple Sources"].includes(existing.source));
   const timeAwayReturn = Boolean(
     away &&
     canProjectAway &&
@@ -517,14 +519,12 @@ async function projectDailyAttendance(
   const isLate = minutes(localClockIn) > minutes(expectedIn) + (policy?.lateGraceMinutes ?? 0);
   const isEarlyDeparture = Boolean(localClockOut && minutes(localClockOut) < minutes(expectedOut));
   const automaticProjection =
-    !existing ||
-    ["Web", "Hardware Terminal", "Multiple Sources"].includes(existing.source) ||
-    (siteDirectionKnown && existing.source === "Site Visit Auto");
+    !protectsAttendanceFromAutomation(existing) &&
+    (!existing ||
+      ["Web", "Hardware Terminal", "Multiple Sources"].includes(existing.source) ||
+      (siteDirectionKnown && existing.source === "Site Visit Auto"));
 
-  if (
-    automaticProjection &&
-    !["Correction Pending", "Corrected"].includes(existing?.status ?? "")
-  ) {
+  if (automaticProjection) {
     const source =
       !existing || existing.source === "Hardware Terminal"
         ? "Hardware Terminal"
@@ -546,7 +546,7 @@ async function projectDailyAttendance(
               const flex = flexibleOfficeSchedule(
                 localClockIn,
                 localClockOut,
-                Number(policy?.standardDailyHours ?? 8),
+                Number(policy?.standardDailyHours ?? VIA_OFFICE_SCHEDULE.workingHours),
                 policy,
               );
               return {
@@ -575,13 +575,10 @@ async function projectDailyAttendance(
       status: "Applied",
       failureReason: automaticProjection
         ? null
-        : "Punch retained as evidence; an HR-entered or automated record was not overwritten.",
+        : "Punch retained as evidence; the daily attendance record was not overwritten.",
     })
     .where(eq(attendanceDevicePunches.id, input.rawPunchId));
-  if (
-    automaticProjection &&
-    !["Correction Pending", "Corrected"].includes(existing?.status ?? "")
-  ) {
+  if (automaticProjection) {
     const [projected] = await tx
       .select({
         clockInAt: attendanceRecords.clockInAt,
@@ -606,7 +603,7 @@ async function projectDailyAttendance(
         date,
         attendanceRecordId: recordId,
         observedWorkHours: Number(projected.calculatedHours),
-        expectedWorkHours: Number(policy?.standardDailyHours ?? 8),
+        expectedWorkHours: Number(policy?.standardDailyHours ?? VIA_OFFICE_SCHEDULE.workingHours),
         explicitOut: evidence.explicitOut,
       });
     }
@@ -1398,6 +1395,7 @@ export async function changeAttendanceDeviceEmployee(
       }
       for (const r of records) {
         if (
+          protectsAttendanceFromAutomation(r) ||
           r.source !== "Hardware Terminal" ||
           !["Present", "Late", "Absent"].includes(r.status) ||
           r.siteVisitId ||
@@ -1607,7 +1605,7 @@ export async function changeAttendanceDeviceEmployee(
             ? zonedParts(first, timezone).time
             : (policy?.expectedClockIn ?? VIA_OFFICE_SCHEDULE.start),
           last ? zonedParts(last, timezone).time : undefined,
-          Number(policy?.standardDailyHours ?? 8),
+          Number(policy?.standardDailyHours ?? VIA_OFFICE_SCHEDULE.workingHours),
           policy,
         );
         await tx

@@ -1,5 +1,6 @@
 import { Fragment, useState, useMemo, useEffect, useCallback } from "react";
 import { createFileRoute } from "@tanstack/react-router";
+import { useQueryClient } from "@tanstack/react-query";
 import { Building2, CalendarClock, ClipboardCheck, Landmark, ShieldCheck } from "lucide-react";
 import { AccessDenied, RequirePermission, useCurrentUser } from "@/lib/auth";
 import { canViewCompanySetupSection } from "@/lib/auth/company-setup-policy";
@@ -38,7 +39,7 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 
-type HolidayMasterRecord = MasterRecord & { date?: string };
+type HolidayMasterRecord = MasterRecord & { date?: string; creditedHours?: number };
 
 const SETTINGS_GROUPS = [
   {
@@ -305,6 +306,7 @@ function MasterDataSection({
   title: string;
 }) {
   const currentUser = useCurrentUser();
+  const queryClient = useQueryClient();
   const service = useMemo(() => new MasterDataService(), []);
 
   // Use state with async loading
@@ -313,6 +315,13 @@ function MasterDataSection({
   const [isFormOpen, setIsFormOpen] = useState(false);
   const [editingRecord, setEditingRecord] = useState<MasterRecord | null>(null);
   const [recordToArchive, setRecordToArchive] = useState<MasterRecord | null>(null);
+  const refreshHolidaySurfaces = () =>
+    collection === "publicHolidays"
+      ? Promise.all([
+          queryClient.invalidateQueries({ queryKey: ["public-holiday-calendar"] }),
+          queryClient.invalidateQueries({ queryKey: ["workforce-analytics"] }),
+        ])
+      : Promise.resolve();
 
   const refresh = useCallback(async () => {
     setIsLoading(true);
@@ -350,7 +359,7 @@ function MasterDataSection({
       await service.archive(collection, recordToArchive.id, currentUser.getActorContext());
       toast.success(`${title} archived`);
       setRecordToArchive(null);
-      await refresh();
+      await Promise.all([refresh(), refreshHolidaySurfaces()]);
     } catch (error: unknown) {
       toast.error(error instanceof Error ? error.message : `Could not archive ${title}`);
     }
@@ -360,7 +369,7 @@ function MasterDataSection({
     try {
       await service.restore(collection, record.id, currentUser.getActorContext());
       toast.success(`${title} restored`);
-      await refresh();
+      await Promise.all([refresh(), refreshHolidaySurfaces()]);
     } catch (error: unknown) {
       toast.error(error instanceof Error ? error.message : `Could not restore ${title}`);
     }
@@ -369,14 +378,24 @@ function MasterDataSection({
   const handleSave = async (recordData: Partial<MasterRecord>) => {
     try {
       const holidayData = recordData as Partial<HolidayMasterRecord>;
+      const holidayHours = holidayData.creditedHours ?? (editingRecord ? undefined : 9);
       if (collection === "publicHolidays" && !holidayData.date) {
         throw new Error("Holiday date is required.");
+      }
+      if (
+        collection === "publicHolidays" &&
+        holidayHours !== undefined &&
+        (!Number.isFinite(holidayHours) || holidayHours < 0 || holidayHours > 24)
+      ) {
+        throw new Error("Holiday paid hours must be between 0 and 24.");
       }
       if (editingRecord) {
         await service.update(
           collection,
           editingRecord.id,
-          recordData,
+          collection === "publicHolidays" && holidayHours !== undefined
+            ? { ...recordData, creditedHours: holidayHours }
+            : recordData,
           currentUser.getActorContext(),
         );
         toast.success(`${title} updated`);
@@ -392,7 +411,9 @@ function MasterDataSection({
             description: recordData.description?.trim() || undefined,
             isActive: recordData.isActive !== false,
             orderIndex: recordData.orderIndex ?? data.length,
-            ...(collection === "publicHolidays" ? { date: holidayData.date } : {}),
+            ...(collection === "publicHolidays"
+              ? { date: holidayData.date, creditedHours: holidayHours }
+              : {}),
             ...(collection === "workingTimes"
               ? {
                   startTime: recordData.startTime,
@@ -413,7 +434,7 @@ function MasterDataSection({
         toast.success(`${title} created`);
       }
       setIsFormOpen(false);
-      await refresh();
+      await Promise.all([refresh(), refreshHolidaySurfaces()]);
     } catch (error: unknown) {
       toast.error(error instanceof Error ? error.message : `Could not save ${title}`);
     }
@@ -429,7 +450,12 @@ function MasterDataSection({
         onArchive={handleArchive}
         onRestore={handleRestore}
         {...(collection === "publicHolidays"
-          ? { columns: [{ key: "date", label: "Holiday Date" }] }
+          ? {
+              columns: [
+                { key: "date", label: "Holiday Date" },
+                { key: "creditedHours", label: "Paid hours" },
+              ],
+            }
           : collection === "workingTimes"
             ? {
                 columns: [
@@ -457,17 +483,38 @@ function MasterDataSection({
       >
         {({ formData, updateField }) =>
           collection === "publicHolidays" ? (
-            <div className="grid gap-2">
-              <label htmlFor="holiday-date" className="text-sm font-medium">
-                Holiday Date
-              </label>
-              <Input
-                id="holiday-date"
-                type="date"
-                value={(formData as Partial<HolidayMasterRecord>).date || ""}
-                onChange={(event) => updateField("date", event.target.value)}
-                required
-              />
+            <div className="grid gap-4 sm:grid-cols-2">
+              <div className="grid gap-2">
+                <label htmlFor="holiday-date" className="text-sm font-medium">
+                  Holiday date
+                </label>
+                <Input
+                  id="holiday-date"
+                  type="date"
+                  value={(formData as Partial<HolidayMasterRecord>).date || ""}
+                  onChange={(event) => updateField("date", event.target.value)}
+                  required
+                />
+              </div>
+              <div className="grid gap-2">
+                <label htmlFor="holiday-hours" className="text-sm font-medium">
+                  Paid hours
+                </label>
+                <Input
+                  id="holiday-hours"
+                  type="number"
+                  min="0"
+                  max="24"
+                  step="0.25"
+                  value={
+                    (formData as Partial<HolidayMasterRecord>).creditedHours ??
+                    (editingRecord ? "" : 9)
+                  }
+                  placeholder={editingRecord ? "Standard day" : undefined}
+                  onChange={(event) => updateField("creditedHours", Number(event.target.value))}
+                  required={!editingRecord}
+                />
+              </div>
             </div>
           ) : collection === "workingTimes" ? (
             <div className="grid gap-4 sm:grid-cols-2">

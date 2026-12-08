@@ -427,6 +427,17 @@ test("expected hours honour holidays, leave and employment dates", () => {
   ])
     assert.equal(calculateAttendanceAnalytics({ ...base, employees: [person] })[0]?.expected, 0);
 });
+
+test("a public holiday credits its configured hours toward weekly attendance", () => {
+  const day = calculateAttendanceAnalytics({
+    ...base,
+    holidays: [{ date: base.dates[0]!, locationId: null, creditedHours: "9" }],
+  })[0]!;
+  assert.equal(day.expected, 0);
+  assert.equal(day.attendanceTarget, 9);
+  assert.equal(day.attendanceCredit, 9);
+  assert.equal(day.missing, 0);
+});
 test("only closed valid attendance counts; missing and provisional records remain distinct", () => {
   const record = {
     employeeId: "a",

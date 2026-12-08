@@ -7,6 +7,14 @@ export function leaveNoticeAssessment(
   startDate: string,
   today: string,
 ): { requiredDays: number; actualDays: number } | null {
+  // Older stored policies may contain a JSON-encoded copy of the same rules.
+  if (typeof rules === "string") {
+    try {
+      rules = JSON.parse(rules) as LeavePolicy["noticeRules"];
+    } catch {
+      return null;
+    }
+  }
   if (!rules?.enabled || workingDays <= 0 || !startDate || !today) return null;
   const requiredDays =
     workingDays > (rules.shortLeaveMaxDays ?? 5)

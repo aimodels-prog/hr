@@ -49,6 +49,7 @@ import { Route as StaffRecommendationsRouteImport } from './routes/staff/recomme
 import { Route as StaffReportsRouteImport } from './routes/staff/reports'
 import { Route as StaffRequestsRouteImport } from './routes/staff/requests'
 import { Route as StaffSettingsRouteImport } from './routes/staff/settings'
+import { Route as StaffShortlistFoldersRouteImport } from './routes/staff/shortlist-folders'
 import { Route as StaffTimeAwayRouteImport } from './routes/staff/time-away'
 import { Route as StaffTimesheetMonitoringRouteImport } from './routes/staff/timesheet-monitoring'
 import { Route as StaffTimesheetSettingsRouteImport } from './routes/staff/timesheet-settings'
@@ -308,6 +309,11 @@ const StaffRequestsRoute = StaffRequestsRouteImport.update({
 const StaffSettingsRoute = StaffSettingsRouteImport.update({
   id: '/settings',
   path: '/settings',
+  getParentRoute: () => StaffRoute,
+} as any)
+const StaffShortlistFoldersRoute = StaffShortlistFoldersRouteImport.update({
+  id: '/shortlist-folders',
+  path: '/shortlist-folders',
   getParentRoute: () => StaffRoute,
 } as any)
 const StaffTimeAwayRoute = StaffTimeAwayRouteImport.update({
@@ -658,6 +664,7 @@ export interface FileRoutesByFullPath {
   '/staff/reports': typeof StaffReportsRoute
   '/staff/requests': typeof StaffRequestsRoute
   '/staff/settings': typeof StaffSettingsRoute
+  '/staff/shortlist-folders': typeof StaffShortlistFoldersRoute
   '/staff/time-away': typeof StaffTimeAwayRoute
   '/staff/timesheet-monitoring': typeof StaffTimesheetMonitoringRoute
   '/staff/timesheet-settings': typeof StaffTimesheetSettingsRoute
@@ -751,6 +758,7 @@ export interface FileRoutesByTo {
   '/staff/reports': typeof StaffReportsRoute
   '/staff/requests': typeof StaffRequestsRoute
   '/staff/settings': typeof StaffSettingsRoute
+  '/staff/shortlist-folders': typeof StaffShortlistFoldersRoute
   '/staff/time-away': typeof StaffTimeAwayRoute
   '/staff/timesheet-monitoring': typeof StaffTimesheetMonitoringRoute
   '/staff/timesheet-settings': typeof StaffTimesheetSettingsRoute
@@ -850,6 +858,7 @@ export interface FileRoutesById {
   '/staff/reports': typeof StaffReportsRoute
   '/staff/requests': typeof StaffRequestsRoute
   '/staff/settings': typeof StaffSettingsRoute
+  '/staff/shortlist-folders': typeof StaffShortlistFoldersRoute
   '/staff/time-away': typeof StaffTimeAwayRoute
   '/staff/timesheet-monitoring': typeof StaffTimesheetMonitoringRoute
   '/staff/timesheet-settings': typeof StaffTimesheetSettingsRoute
@@ -952,6 +961,7 @@ export interface FileRouteTypes {
     | '/staff/reports'
     | '/staff/requests'
     | '/staff/settings'
+    | '/staff/shortlist-folders'
     | '/staff/time-away'
     | '/staff/timesheet-monitoring'
     | '/staff/timesheet-settings'
@@ -1045,6 +1055,7 @@ export interface FileRouteTypes {
     | '/staff/reports'
     | '/staff/requests'
     | '/staff/settings'
+    | '/staff/shortlist-folders'
     | '/staff/time-away'
     | '/staff/timesheet-monitoring'
     | '/staff/timesheet-settings'
@@ -1143,6 +1154,7 @@ export interface FileRouteTypes {
     | '/staff/reports'
     | '/staff/requests'
     | '/staff/settings'
+    | '/staff/shortlist-folders'
     | '/staff/time-away'
     | '/staff/timesheet-monitoring'
     | '/staff/timesheet-settings'
@@ -1497,6 +1509,13 @@ declare module '@tanstack/react-router' {
       path: '/settings'
       fullPath: '/staff/settings'
       preLoaderRoute: typeof StaffSettingsRouteImport
+      parentRoute: typeof StaffRoute
+    }
+    '/staff/shortlist-folders': {
+      id: '/staff/shortlist-folders'
+      path: '/shortlist-folders'
+      fullPath: '/staff/shortlist-folders'
+      preLoaderRoute: typeof StaffShortlistFoldersRouteImport
       parentRoute: typeof StaffRoute
     }
     '/staff/time-away': {
@@ -2095,6 +2114,7 @@ interface StaffRouteChildren {
   StaffReportsRoute: typeof StaffReportsRoute
   StaffRequestsRoute: typeof StaffRequestsRoute
   StaffSettingsRoute: typeof StaffSettingsRoute
+  StaffShortlistFoldersRoute: typeof StaffShortlistFoldersRoute
   StaffTimeAwayRoute: typeof StaffTimeAwayRoute
   StaffTimesheetMonitoringRoute: typeof StaffTimesheetMonitoringRoute
   StaffTimesheetSettingsRoute: typeof StaffTimesheetSettingsRoute
@@ -2159,6 +2179,7 @@ const StaffRouteChildren: StaffRouteChildren = {
   StaffReportsRoute: StaffReportsRoute,
   StaffRequestsRoute: StaffRequestsRoute,
   StaffSettingsRoute: StaffSettingsRoute,
+  StaffShortlistFoldersRoute: StaffShortlistFoldersRoute,
   StaffTimeAwayRoute: StaffTimeAwayRoute,
   StaffTimesheetMonitoringRoute: StaffTimesheetMonitoringRoute,
   StaffTimesheetSettingsRoute: StaffTimesheetSettingsRoute,

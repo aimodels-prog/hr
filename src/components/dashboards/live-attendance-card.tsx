@@ -4,6 +4,7 @@ import { Clock3 } from "lucide-react";
 import { useCurrentUser } from "@/lib/auth";
 import { getMyLiveAttendanceFn } from "@/lib/server-functions/attendance.server";
 import { formatWorkedMinutes, workedMinutes } from "@/lib/data/live-attendance";
+import { isGreenWorkday } from "@/lib/data/working-hours";
 
 export function LiveAttendanceCard() {
   const user = useCurrentUser();
@@ -138,7 +139,9 @@ export function LiveAttendanceCard() {
         </p>
       ) : (
         <div className="mt-3 flex flex-wrap items-end justify-between gap-4">
-          <p className="text-3xl font-semibold tabular-nums">
+          <p
+            className={`text-3xl font-semibold tabular-nums ${!stale && isGreenWorkday(workedMinutes(record, now) / 60, data.targetMinutes / 60) ? "text-emerald-700 dark:text-emerald-300" : ""}`}
+          >
             {formatWorkedMinutes(workedMinutes(record, now))}
           </p>
           <div className="flex flex-wrap gap-x-6 gap-y-2 text-sm text-muted-foreground">

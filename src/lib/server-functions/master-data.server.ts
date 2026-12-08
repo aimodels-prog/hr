@@ -54,6 +54,7 @@ const MasterDataInputSchema = z.object({
   name: z.string().trim().min(1, "Name is required").max(100, "Name cannot exceed 100 characters"),
   code: z.string().trim().max(30, "Code cannot exceed 30 characters").optional(),
   description: z.string().trim().max(500, "Description cannot exceed 500 characters").optional(),
+  departmentId: z.string().uuid().optional(),
   isActive: z.boolean().optional().default(true),
   orderIndex: z
     .number()
@@ -65,6 +66,7 @@ const MasterDataInputSchema = z.object({
     .string()
     .regex(/^\d{4}-\d{2}-\d{2}$/, "Invalid date format (YYYY-MM-DD)")
     .optional(),
+  creditedHours: z.number().min(0).max(24).optional(),
   latitude: z.number().min(-90).max(90).optional(),
   longitude: z.number().min(-180).max(180).optional(),
   radiusMeters: z.number().int().min(25).max(50_000).optional(),
@@ -83,7 +85,7 @@ const MasterDataInputSchema = z.object({
   decimalPlaces: z.number().int().min(0).max(4).optional(),
 });
 
-const MasterDataUpdateInputSchema = MasterDataInputSchema.partial();
+const MasterDataUpdateInputSchema = MasterDataInputSchema.omit({ departmentId: true }).partial();
 
 const ProjectInputSchema = z.object({
   name: z.string().trim().min(1, "Project name is required").max(100),

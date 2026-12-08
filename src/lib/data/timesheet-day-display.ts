@@ -1,12 +1,13 @@
 import { isApprovedRemoteWork, type ApprovedLeaveDates } from "./approved-leave.ts";
 import type { TimesheetEntry } from "./timesheet-types.ts";
+import { isGreenWorkday } from "./working-hours.ts";
 
 /** A weekend follows the organisation's configured working days, not fixed weekdays. */
 export function isTimesheetWeekend(date: Date, workingDays: readonly number[]): boolean {
   return !workingDays.includes(date.getDay());
 }
 
-/** A green day means the configured work target is covered, not overtime approval. */
+/** Green is visual only. It does not imply the full work target has been met. */
 export function meetsTimesheetDailyTarget({
   workedHours,
   paidLeaveHours,
@@ -24,8 +25,8 @@ export function meetsTimesheetDailyTarget({
   return (
     amounts.every((amount) => Number.isFinite(amount) && amount >= 0) &&
     targetHours > 0 &&
-    (workingDay || workedHours >= targetHours) &&
-    Math.round((workedHours + paidLeaveHours + holidayHours) * 100) >= Math.round(targetHours * 100)
+    (workingDay || isGreenWorkday(workedHours, targetHours)) &&
+    isGreenWorkday(workedHours + paidLeaveHours + holidayHours, targetHours)
   );
 }
 

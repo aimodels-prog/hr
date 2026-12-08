@@ -4,6 +4,7 @@ export interface ApprovalRoutingSettings {
   managerlessExecutiveTravelReviewerRole: "Accounts" | "HR";
   managerlessExecutiveTravelNotifyHr: boolean;
   managerlessExecutiveAttendanceReviewerEmployeeId: string | null;
+  selfAttendanceApproverEmployeeId: string | null;
 }
 
 export const DEFAULT_APPROVAL_ROUTING_SETTINGS: ApprovalRoutingSettings = {
@@ -14,6 +15,7 @@ export const DEFAULT_APPROVAL_ROUTING_SETTINGS: ApprovalRoutingSettings = {
   managerlessExecutiveTravelNotifyHr: true,
   // HR reviews by default. An organisation may explicitly name one active reviewer.
   managerlessExecutiveAttendanceReviewerEmployeeId: null,
+  selfAttendanceApproverEmployeeId: null,
 };
 
 export function parseApprovalRoutingSettings(value: unknown): ApprovalRoutingSettings {
@@ -24,6 +26,7 @@ export function parseApprovalRoutingSettings(value: unknown): ApprovalRoutingSet
   const reviewer = candidate["hrOwnRequestReviewerEmployeeId"];
   const travelRole = candidate["managerlessExecutiveTravelReviewerRole"];
   const attendanceReviewer = candidate["managerlessExecutiveAttendanceReviewerEmployeeId"];
+  const selfApprover = candidate["selfAttendanceApproverEmployeeId"];
   return {
     hrOwnRequestReviewerEmployeeId:
       typeof reviewer === "string" && reviewer.trim() ? reviewer.trim() : null,
@@ -33,6 +36,11 @@ export function parseApprovalRoutingSettings(value: unknown): ApprovalRoutingSet
     managerlessExecutiveAttendanceReviewerEmployeeId:
       typeof attendanceReviewer === "string" && attendanceReviewer.trim()
         ? attendanceReviewer.trim()
+        : null,
+    selfAttendanceApproverEmployeeId:
+      typeof selfApprover === "string" &&
+      /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(selfApprover)
+        ? selfApprover.toLowerCase()
         : null,
   };
 }

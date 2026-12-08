@@ -1,7 +1,7 @@
 import { SafeForm } from "@/components/ui/safe-form";
 import { SearchableSelect } from "@/components/ui/searchable-select";
 import { createFileRoute, notFound, useNavigate } from "@tanstack/react-router";
-import { useEffect, useState, useMemo } from "react";
+import { useCallback, useEffect, useState, useMemo } from "react";
 import { RequirePermission, useCurrentUser } from "@/lib/auth";
 import { VacancyService } from "@/lib/data/vacancy-service";
 import { vacancyReasonRequired } from "@/lib/data/change-reason-policy";
@@ -27,7 +27,7 @@ import {
   SectionLink as TabsTrigger,
 } from "@/components/ui/page-sections";
 import { StatusBadge } from "@/components/ui/status-badge";
-import { Badge } from "@/components/ui/badge";
+import { Badge, badgeVariants } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { updateVacancyOpportunitySettingsFn } from "@/lib/server-functions/vacancy.server";
@@ -77,6 +77,8 @@ import {
   Archive,
   Globe,
   SearchCheck,
+  Eye,
+  Folder,
 } from "lucide-react";
 import { AuditViewer } from "@/components/audit-viewer";
 import { DecisionPanel } from "@/components/offers/decision-panel";
@@ -90,6 +92,11 @@ import { CandidatePoolService } from "@/lib/data/candidate-pool-service";
 import { PreliminaryScoreExplanation } from "@/components/recruitment/preliminary-score-explanation";
 import { CandidateCvActions } from "@/components/recruitment/candidate-cv-actions";
 import { CandidateRemarkInline } from "@/components/recruitment/candidate-remark-dialog";
+import { ShortlistFoldersLink } from "@/components/recruitment/shortlist-folders-link";
+import {
+  ShortlistFolderDialog,
+  type ShortlistFolder,
+} from "@/components/recruitment/shortlist-folder-dialog";
 import { COUNTRY_OPTIONS, locationCountryCode } from "@/lib/recruitment/countries";
 import { applicationList } from "@/lib/recruitment/application-lists";
 import {
@@ -103,6 +110,9 @@ import {
   unselectCandidateForInterviewFn,
   shortlistCandidateApplicationFn,
   unshortlistCandidateApplicationFn,
+  getShortlistFoldersFn,
+  createShortlistFolderFn,
+  markCandidateViewedFn,
 } from "@/lib/server-functions/candidate.server";
 
 export const Route = createFileRoute("/staff/vacancies/$vacancyId")({
@@ -239,6 +249,15 @@ function VacancyDetailRoute() {
   const [pipelineCountry, setPipelineCountry] = useState("all");
   const [pipelineArea, setPipelineArea] = useState("");
   const [previewApplicationId, setPreviewApplicationId] = useState<string | null>(null);
+  const [shortlistFolders, setShortlistFolders] = useState<ShortlistFolder[]>([]);
+  const [folderLoading, setFolderLoading] = useState(false);
+  const [folderLoadError, setFolderLoadError] = useState(false);
+  const [folderFilter, setFolderFilter] = useState("all");
+  const [folderDialog, setFolderDialog] = useState<{
+    candidateId: string;
+    applicationId: string;
+  } | null>(null);
+  const [viewedCandidates, setViewedCandidates] = useState<Set<string>>(() => new Set());
 
   useEffect(() => {
     const saved = readCandidateReviewQueue(vacancy.id);
@@ -250,6 +269,7 @@ function VacancyDetailRoute() {
     setApplicationSort(saved.applicationSort);
     setPipelineView(saved.pipelineView);
     setPipelineSearch(saved.pipelineSearch);
+    setFolderFilter(saved.folderFilter ?? "all");
     const timer = window.setTimeout(() => {
       window.scrollTo({ top: saved.scrollY, behavior: "auto" });
       const list = document.getElementById("vacancy-application-list");
@@ -267,6 +287,28 @@ function VacancyDetailRoute() {
     [currentUser.activeRole, currentUser.userId, currentUser.workspaceEmail],
   );
   const databaseVacancyId = vacancy.databaseId ?? vacancy.id;
+
+  const loadShortlistFolders = useCallback(async () => {
+    if (!canManageCandidates) return;
+    setFolderLoading(true);
+    setFolderLoadError(false);
+    try {
+      setShortlistFolders(await getShortlistFoldersFn({ data: serverActor }));
+    } catch {
+      setFolderLoadError(true);
+    } finally {
+      setFolderLoading(false);
+    }
+  }, [canManageCandidates, serverActor]);
+
+  useEffect(() => {
+    void loadShortlistFolders();
+  }, [loadShortlistFolders]);
+
+  const chooseFolderFor = (candidateId: string, applicationId: string) => {
+    setFolderDialog({ candidateId, applicationId });
+    void loadShortlistFolders();
+  };
 
   useEffect(() => {
     let cancelled = false;
@@ -456,6 +498,12 @@ function VacancyDetailRoute() {
   );
   const pipelineApplications = applications
     .filter((application) => pipelineView === "all" || pipelineStage(application) === pipelineView)
+    .filter(
+      (application) =>
+        pipelineView !== "shortlisted" ||
+        folderFilter === "all" ||
+        (application.shortlistFolderId ?? "unfiled") === folderFilter,
+    )
     .filter((application) => {
       const candidate = candidates.find((item) => item.id === application.candidateId);
       if (
@@ -479,6 +527,11 @@ function VacancyDetailRoute() {
     .sort((left, right) => right.createdAt.localeCompare(left.createdAt));
   const previewApplication = applications.find((item) => item.id === previewApplicationId);
   const previewCandidate = candidates.find((item) => item.id === previewApplication?.candidateId);
+  const filingApplication = applications.find((item) => item.id === folderDialog?.applicationId);
+  const filingCandidate = candidates.find((item) => item.id === folderDialog?.candidateId);
+  const filingCandidateName = filingCandidate
+    ? `${filingCandidate.firstName} ${filingCandidate.lastName}`
+    : "this candidate";
   const applicationSources = [...new Set(applications.map((item) => item.source))].sort();
   const filteredApplications = applications
     .filter((application) => {
@@ -551,6 +604,7 @@ function VacancyDetailRoute() {
       applicationSort,
       pipelineView,
       pipelineSearch,
+      folderFilter,
       scrollY: window.scrollY,
       listScrollTop: document.getElementById("vacancy-application-list")?.scrollTop ?? 0,
     });
@@ -831,21 +885,42 @@ function VacancyDetailRoute() {
     }
   };
 
-  const shortlistApplication = async (candidateId: string) => {
+  const shortlistApplication = async (candidateId: string, folder: ShortlistFolder) => {
     setShortlistingCandidateId(candidateId);
     try {
       await shortlistCandidateApplicationFn({
-        data: { actor: serverActor, vacancyId: databaseVacancyId, candidateId },
+        data: {
+          actor: serverActor,
+          vacancyId: databaseVacancyId,
+          candidateId,
+          folderId: folder.id,
+        },
       });
       await candidateService.hydrateCompatibilityCache(context);
       refreshScreening();
+      setFolderFilter(folder.id);
       setPipelineView("shortlisted");
-      toast.success("Candidate added to the shortlist. No invitation has been sent.");
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : "Could not shortlist this candidate.");
+      setFolderDialog(null);
+      toast.success(`Candidate saved to ${folder.name}.`, {
+        action: {
+          label: "Open folder",
+          onClick: () =>
+            void navigate({ to: "/staff/shortlist-folders", search: { folder: folder.id } }),
+        },
+      });
     } finally {
       setShortlistingCandidateId(null);
     }
+  };
+
+  const openApplicationPreview = (applicationId: string, candidateId: string) => {
+    setPreviewApplicationId(applicationId);
+    if (viewedCandidates.has(candidateId)) return;
+    void markCandidateViewedFn({ data: { actor: serverActor, candidateId, applicationId } })
+      .then(() => setViewedCandidates((current) => new Set([...current, candidateId])))
+      .catch(() => {
+        /* The preview remains open if view tracking cannot be saved. */
+      });
   };
 
   const unshortlistApplication = async (candidateId: string) => {
@@ -1359,17 +1434,16 @@ function VacancyDetailRoute() {
 
           <TabsContent value="applications" className="pt-4">
             <Card>
-              <CardHeader className="flex flex-row items-center justify-between gap-3">
+              <CardHeader className="flex flex-col items-start gap-3 sm:flex-row sm:items-center sm:justify-between">
                 <div>
                   <CardTitle>Candidates for this role</CardTitle>
-                  <p className="mt-1 text-sm text-muted-foreground">
-                    Move candidates from review to the first shortlist, then to a second shortlist
-                    after your call. Interviews can be scheduled here or recorded later.
-                  </p>
                 </div>
-                <Button variant="outline" onClick={() => setActiveTab("shortlist")}>
-                  Optional CV analysis
-                </Button>
+                <div className="flex flex-wrap gap-2">
+                  <ShortlistFoldersLink />
+                  <Button variant="outline" onClick={() => setActiveTab("shortlist")}>
+                    Optional CV analysis
+                  </Button>
+                </div>
               </CardHeader>
               <CardContent className="space-y-3">
                 <nav
@@ -1416,6 +1490,49 @@ function VacancyDetailRoute() {
                     </button>
                   ))}
                 </nav>
+                {pipelineView === "shortlisted" && canManageCandidates && (
+                  <nav
+                    aria-label="Shortlist folders"
+                    className="flex flex-wrap gap-2 rounded-lg border bg-muted/30 p-2.5"
+                  >
+                    {[
+                      { id: "all", name: "All shortlisted" },
+                      ...shortlistFolders,
+                      { id: "unfiled", name: "No folder" },
+                    ].map((folder) => (
+                      <Button
+                        key={folder.id}
+                        type="button"
+                        size="sm"
+                        variant={folderFilter === folder.id ? "secondary" : "ghost"}
+                        aria-pressed={folderFilter === folder.id}
+                        onClick={() => setFolderFilter(folder.id)}
+                      >
+                        <Folder aria-hidden="true" className="size-4 text-primary" />
+                        {folder.name}
+                        <span className="text-xs tabular-nums text-muted-foreground">
+                          {
+                            shortlistedApplications.filter(
+                              (application) =>
+                                folder.id === "all" ||
+                                (application.shortlistFolderId ?? "unfiled") === folder.id,
+                            ).length
+                          }
+                        </span>
+                      </Button>
+                    ))}
+                    {folderLoadError && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        onClick={() => void loadShortlistFolders()}
+                      >
+                        Retry loading folders
+                      </Button>
+                    )}
+                  </nav>
+                )}
                 {applications.length > 0 && (
                   <div className="grid gap-2 sm:grid-cols-3">
                     <Input
@@ -1450,7 +1567,9 @@ function VacancyDetailRoute() {
                     {pipelineSearch || pipelineCountry !== "all" || pipelineArea
                       ? "No candidates match this search."
                       : pipelineView === "shortlisted"
-                        ? "No candidates in the first shortlist yet."
+                        ? folderFilter === "all"
+                          ? "No candidates in the first shortlist yet."
+                          : "No candidates in this folder for this vacancy yet."
                         : pipelineView === "first_interview"
                           ? "No candidates awaiting a first interview."
                           : pipelineView === "second"
@@ -1463,6 +1582,14 @@ function VacancyDetailRoute() {
                       (item) => item.id === application.candidateId,
                     );
                     const stage = applicationStage(application);
+                    const viewed = Boolean(
+                      candidate?.firstViewedAt ||
+                      application.firstCvOpenedAt ||
+                      viewedCandidates.has(application.candidateId),
+                    );
+                    const folder = shortlistFolders.find(
+                      (item) => item.id === application.shortlistFolderId,
+                    );
                     const canProgress =
                       canManageCandidates &&
                       ["New", "On Hold", "Shortlisted"].includes(application.status) &&
@@ -1492,7 +1619,7 @@ function VacancyDetailRoute() {
                     return (
                       <div
                         key={application.id}
-                        className="flex flex-col gap-2 rounded-md border p-4 sm:flex-row sm:items-center sm:justify-between"
+                        className={`flex flex-col gap-2 rounded-md border p-4 sm:flex-row sm:items-center sm:justify-between ${viewed ? "border-primary/20 bg-primary/5" : ""}`}
                       >
                         <div>
                           <Link
@@ -1512,6 +1639,24 @@ function VacancyDetailRoute() {
                               ? `${candidate.firstName} ${candidate.lastName}`
                               : application.referenceId}
                           </Link>
+                          {viewed && (
+                            <Badge variant="secondary" className="ml-2">
+                              <Eye aria-hidden="true" className="mr-1 size-3" /> Viewed
+                            </Badge>
+                          )}
+                          {folder && (
+                            <Link
+                              to="/staff/shortlist-folders"
+                              search={{ folder: folder.id }}
+                              className={badgeVariants({
+                                variant: "outline",
+                                className:
+                                  "ml-2 border-primary/25 text-primary hover:bg-primary/10 hover:underline",
+                              })}
+                            >
+                              <Folder aria-hidden="true" className="mr-1 size-3" /> {folder.name}
+                            </Link>
+                          )}
                           <p className="text-xs text-muted-foreground">
                             {application.firstCvOpenedAt
                               ? `CV opened by ${application.firstCvOpenedBy ?? "HR"}`
@@ -1567,7 +1712,9 @@ function VacancyDetailRoute() {
                             <Button
                               size="sm"
                               variant="outline"
-                              onClick={() => setPreviewApplicationId(application.id)}
+                              onClick={() =>
+                                openApplicationPreview(application.id, application.candidateId)
+                              }
                             >
                               Preview application
                             </Button>
@@ -1588,13 +1735,30 @@ function VacancyDetailRoute() {
                               disabled={
                                 shortlistingCandidateId !== null || selectingCandidateId !== null
                               }
-                              onClick={() => void shortlistApplication(application.candidateId)}
+                              onClick={() =>
+                                chooseFolderFor(application.candidateId, application.id)
+                              }
                             >
                               {shortlistingCandidateId === application.candidateId
                                 ? "Shortlisting..."
                                 : "Shortlist"}
                             </Button>
                           )}
+                          {stage === "shortlisted" &&
+                            canManageCandidates &&
+                            vacancy.status === "Open" && (
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                disabled={shortlistingCandidateId !== null}
+                                onClick={() =>
+                                  chooseFolderFor(application.candidateId, application.id)
+                                }
+                              >
+                                <Folder className="size-4" />{" "}
+                                {folder ? "Move folder" : "Add to folder"}
+                              </Button>
+                            )}
                           {stage === "shortlisted" &&
                             canManageCandidates &&
                             vacancy.status === "Open" && (
@@ -2004,10 +2168,15 @@ function VacancyDetailRoute() {
                           !candidate?.mergedIntoId &&
                           candidate?.stage !== "Archived";
                         const score = latestRuns.get(application.candidateId)?.preliminaryScore;
+                        const viewed = Boolean(
+                          candidate?.firstViewedAt ||
+                          application.firstCvOpenedAt ||
+                          viewedCandidates.has(application.candidateId),
+                        );
                         return (
                           <div
                             key={application.id}
-                            className="flex flex-wrap items-center justify-between gap-3 p-4"
+                            className={`flex flex-wrap items-center justify-between gap-3 p-4 ${viewed ? "bg-primary/5" : ""}`}
                           >
                             <div className="min-w-0">
                               <Link
@@ -2027,6 +2196,11 @@ function VacancyDetailRoute() {
                                   ? `${candidate.firstName} ${candidate.lastName}`
                                   : application.referenceId}
                               </Link>
+                              {viewed && (
+                                <Badge variant="secondary" className="ml-2">
+                                  <Eye aria-hidden="true" className="mr-1 size-3" /> Viewed
+                                </Badge>
+                              )}
                               <p className="text-xs text-muted-foreground">
                                 {application.firstCvOpenedAt
                                   ? `CV opened by ${application.firstCvOpenedBy ?? "HR"}`
@@ -3309,6 +3483,26 @@ function VacancyDetailRoute() {
             <AuditViewer entityId={vacancy.id} entityType="vacancy" />
           </TabsContent>
         </Tabs>
+        {folderDialog && (
+          <ShortlistFolderDialog
+            key={folderDialog.applicationId}
+            folders={shortlistFolders}
+            candidateName={filingCandidateName}
+            currentFolderId={filingApplication?.shortlistFolderId}
+            loading={folderLoading}
+            folderLoadError={folderLoadError}
+            onRetry={() => void loadShortlistFolders()}
+            onCreate={async (name) => {
+              const created = await createShortlistFolderFn({ data: { actor: serverActor, name } });
+              setShortlistFolders((current) =>
+                [...current, created].sort((left, right) => left.name.localeCompare(right.name)),
+              );
+              return created;
+            }}
+            onChoose={(folder) => shortlistApplication(folderDialog.candidateId, folder)}
+            onClose={() => setFolderDialog(null)}
+          />
+        )}
         <Dialog
           open={Boolean(previewApplication)}
           onOpenChange={(open) => !open && setPreviewApplicationId(null)}
@@ -3380,6 +3574,23 @@ function VacancyDetailRoute() {
                     firstOpenedAt={previewApplication.firstCvOpenedAt}
                     firstOpenedBy={previewApplication.firstCvOpenedBy}
                   />
+                  {canManageCandidates &&
+                    vacancy.status === "Open" &&
+                    ["New", "On Hold"].includes(previewApplication.status) &&
+                    !previewCandidate?.doNotContact &&
+                    !previewCandidate?.mergedIntoId &&
+                    previewCandidate?.stage !== "Archived" && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        onClick={() => {
+                          setPreviewApplicationId(null);
+                          chooseFolderFor(previewApplication.candidateId, previewApplication.id);
+                        }}
+                      >
+                        <Folder className="size-4" /> Shortlist
+                      </Button>
+                    )}
                   <Button asChild variant="outline" size="sm">
                     <Link
                       to="/staff/candidates/$candidateId"

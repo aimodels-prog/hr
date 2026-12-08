@@ -960,9 +960,11 @@ export class LeaveService {
       allocations: Array<{ policyId: string; leaveYear: number; days: number }>;
       remainingPay: "Paid" | "Unpaid";
     },
+    onBehalf?: { recordVersion: number },
   ): Promise<LeaveRequest> {
     if (typeof window === "undefined") {
-      if (specialAllocation) throw new Error("Special leave allocation requires PostgreSQL.");
+      if (specialAllocation || onBehalf)
+        throw new Error("Special and delegated leave decisions require PostgreSQL.");
       return decision === "approve"
         ? this.approveRequest(requestId, context)
         : this.rejectRequest(requestId, reason ?? "", context);
@@ -975,6 +977,7 @@ export class LeaveService {
         decision,
         ...(reason?.trim() ? { reason: reason.trim() } : {}),
         ...(specialAllocation ? { specialAllocation } : {}),
+        ...(onBehalf ? { onBehalf } : {}),
       },
     });
     await this.hydrateCompatibilityCache(context);
@@ -2856,6 +2859,44 @@ export class LeaveService {
     // Available = (Entitlement + Carried + Accrued + Adjustments) - Taken - ApprovedFuture
     const available = entitlement + carriedForward + accrued + adjustments - taken - approvedFuture;
 
+    const nextYearPosted = getApplicationDataServices()
+      .storage.readCollection<{
+        employeeId: string;
+        policyId: string;
+        leaveYear: number;
+      }>("leave_database_balances")
+      .some(
+        (row) =>
+          row.employeeId === employeeId &&
+          row.policyId === policyId &&
+          row.leaveYear === leaveYear + 1,
+      );
+    const reservedForNextYear = nextYearPosted
+      ? 0
+      : allRequests.reduce((total, request) => {
+          if (
+            request.policyId !== policyId ||
+            request.policySnapshot.advanceCarryoverFromYear !== leaveYear ||
+            ![
+              "Pending Line Manager",
+              "Pending HR",
+              "Pending Super Admin",
+              "Approved",
+              "Taken",
+              "Cancellation Pending",
+              "Amendment Pending Line Manager",
+              "Amendment Pending HR",
+            ].includes(request.status)
+          )
+            return total;
+          return (
+            total +
+            Math.max(
+              request.workingDaysRequested,
+              request.pendingAmendment?.proposedWorkingDays ?? 0,
+            )
+          );
+        }, 0);
     return {
       employeeId,
       policyId,
@@ -2868,8 +2909,9 @@ export class LeaveService {
       taken,
       approvedFuture,
       pending,
+      reservedForNextYear,
       available,
-      projectedAvailable: available - pending,
+      projectedAvailable: available - pending - reservedForNextYear,
     };
   }
 
@@ -2883,6 +2925,7 @@ export class LeaveService {
   getSpecialAllocationSources(employeeId: string, context: ActorContext) {
     if (
       context.actor.activeRole !== "HR" &&
+      context.actor.activeRole !== "Super Admin" &&
       !this.getPendingRequestsForIndependentReviewer(context).some(
         (request) =>
           request.employeeId === employeeId && Boolean(request.policySnapshot.specialRequest),

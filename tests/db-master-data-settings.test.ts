@@ -216,12 +216,22 @@ test(
           name: "National Day",
           code: "NAT-DAY",
           date: "2026-11-18",
+          creditedHours: 9,
           isActive: true,
           orderIndex: 1,
         },
         actor,
       );
       assert.equal(holiday.date, "2026-11-18");
+      assert.equal(holiday.creditedHours, 9);
+      const updatedHoliday = await updateCollectionRecord(
+        orgId,
+        "publicHolidays",
+        holiday.id,
+        { creditedHours: 8.5 },
+        actor,
+      );
+      assert.equal(updatedHoliday.creditedHours, 8.5);
 
       const office = await createCollectionRecord(
         orgId,

@@ -5,6 +5,8 @@ import {
   decideTimesheetInDatabase,
   generateTimesheetPeriodsInDatabase,
   getOrCreateTimesheetInDatabase,
+  getOwnCurrentTimesheetReview,
+  getOwnTimesheetPeriodSummaries,
   listTimesheetSnapshotForActor,
   lockTimesheetForPayrollInDatabase,
   reopenTimesheetInDatabase,
@@ -101,6 +103,25 @@ export const getTimesheetSnapshotFn = createServerFn({ method: "GET" })
   .handler(async ({ data }) => {
     const v = await verify(data.actor);
     return listTimesheetSnapshotForActor(v.organisationId, v.actor);
+  });
+
+export const getOwnCurrentTimesheetReviewFn = createServerFn({ method: "GET" })
+  .validator((input) => Submit.parse(input))
+  .handler(async ({ data }) => {
+    const v = await verify(data.actor);
+    return getOwnCurrentTimesheetReview(v.organisationId, data.timesheetId, v.actor);
+  });
+
+export const getOwnTimesheetPeriodSummariesFn = createServerFn({ method: "GET" })
+  .validator((input) =>
+    z
+      .object({ actor: Actor, periodIds: z.array(z.uuid()).min(1).max(6) })
+      .strict()
+      .parse(input),
+  )
+  .handler(async ({ data }) => {
+    const { organisationId, actor } = await verify(data.actor);
+    return getOwnTimesheetPeriodSummaries(organisationId, data.periodIds, actor);
   });
 
 const Settings = z

@@ -1,6 +1,8 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { recordedAttendanceHours, recordedWorkingHours } from "@/lib/data/recorded-hours";
+import { clockedAttendanceMinutes, recordedAttendanceHours } from "@/lib/data/recorded-hours";
+import { isGreenWorkday } from "@/lib/data/working-hours";
 import { attendanceDayCredit } from "@/lib/data/attendance-day-credit";
+import { formatWorkedMinutes } from "@/lib/data/live-attendance";
 import { dailyAttendanceStatus } from "@/lib/data/attendance-list";
 import {
   approvedLeaveCoversDate,
@@ -10,6 +12,8 @@ import {
 } from "@/lib/data/approved-leave";
 import { listOwnApprovedTimeAwayMonthFn } from "@/lib/server-functions/time-away.server";
 import { useQuery } from "@tanstack/react-query";
+import { usePublicHolidays } from "@/components/attendance/use-public-holidays";
+import { publicHolidayOn } from "@/lib/data/public-holiday-calendar";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { eachDayOfInterval, endOfMonth, format, parseISO, startOfMonth } from "date-fns";
 import {
@@ -29,7 +33,7 @@ import { getApplicationDataServices } from "@/lib/data/application-data";
 import { AttendanceService } from "@/lib/data/attendance-service";
 import { getBrowserOfficeLocation } from "@/lib/data/browser-office-location";
 import { LeaveService } from "@/lib/data/leave-service";
-import { flexibleOfficeSchedule } from "@/lib/data/office-schedule";
+import { flexibleAttendanceSchedule } from "@/lib/data/office-schedule";
 import {
   canCancelSiteVisit,
   siteVisitLocalNow,
@@ -93,10 +97,29 @@ import { Textarea } from "@/components/ui/textarea";
 export const Route = createFileRoute("/staff/me/attendance")({
   validateSearch: (
     search: Record<string, unknown>,
-  ): { action?: "site-visit"; correct?: string } => ({
+  ): {
+    action?: "site-visit";
+    correct?: string;
+    days?: 7 | 30 | 90;
+    day?: string;
+    month?: string;
+  } => ({
     ...(search["action"] === "site-visit" ? { action: "site-visit" as const } : {}),
-    ...(typeof search["correct"] === "string" && /^\d{4}-\d{2}-\d{2}$/.test(search["correct"])
+    ...(typeof search["correct"] === "string" &&
+    /^\d{4}-\d{2}-\d{2}$/.test(search["correct"]) &&
+    Number.isFinite(parseISO(search["correct"]).getTime())
       ? { correct: search["correct"] }
+      : {}),
+    ...(search["days"] === 7 || search["days"] === 30 || search["days"] === 90
+      ? { days: search["days"] }
+      : {}),
+    ...(typeof search["day"] === "string" &&
+    /^\d{4}-\d{2}-\d{2}$/.test(search["day"]) &&
+    Number.isFinite(parseISO(search["day"]).getTime())
+      ? { day: search["day"] }
+      : {}),
+    ...(typeof search["month"] === "string" && /^\d{4}-(0[1-9]|1[0-2])$/.test(search["month"])
+      ? { month: search["month"] }
       : {}),
   }),
   component: MyAttendanceRoute,
@@ -129,7 +152,32 @@ function MyAttendanceRoute() {
   );
   const [revision, setRevision] = useState(0);
   const [attendanceReady, setAttendanceReady] = useState(false);
-  const [currentMonth, setCurrentMonth] = useState(startOfMonth(new Date()));
+  const [activeTab, setActiveTab] = useState("attendance");
+  const currentMonth = startOfMonth(
+    parseISO(
+      search.day ??
+        (search.month
+          ? `${search.month}-01`
+          : search.correct && search.correct < localNow.date
+            ? search.correct
+            : localNow.date),
+    ),
+  );
+  const changeMonth = (offset: number) => {
+    const month = format(
+      new Date(currentMonth.getFullYear(), currentMonth.getMonth() + offset, 1),
+      "yyyy-MM",
+    );
+    void navigate({
+      search: (previous) => {
+        const next = { ...previous, month };
+        delete next.day;
+        return next;
+      },
+      hash: "attendance-records",
+      replace: true,
+    });
+  };
   const [locating, setLocating] = useState(false);
   const [correctionRecord, setCorrectionRecord] = useState<AttendanceRecord | null>(null);
   const openedCorrectionLink = useRef("");
@@ -180,6 +228,18 @@ function MyAttendanceRoute() {
     enabled: Boolean(employeeId && attendanceReady),
     staleTime: 30_000,
   });
+  const holidayCalendar = usePublicHolidays();
+  const reviewRecordReady = attendanceReady && approvedAwayQuery.isSuccess;
+
+  useEffect(() => {
+    if (search.day) setActiveTab("attendance");
+  }, [search.day]);
+  useEffect(() => {
+    if (!search.day || !reviewRecordReady || activeTab !== "attendance") return;
+    const target = document.getElementById("attendance-record");
+    target?.focus({ preventScroll: true });
+    target?.scrollIntoView({ block: "center" });
+  }, [activeTab, reviewRecordReady, search.day]);
 
   useEffect(() => {
     if (search.action === "site-visit") setSiteVisitOpen(true);
@@ -239,7 +299,6 @@ function MyAttendanceRoute() {
       record?.status ??
       attendanceService.reconcileDailyStatus(employeeId, search.correct, actorContext)?.status;
     if (["On Leave", "Holiday", "Rest Day"].includes(status ?? "")) return;
-    setCurrentMonth(startOfMonth(parseISO(search.correct)));
     openedCorrectionLink.current = search.correct;
     const pending = attendanceService
       .getCorrectionsForEmployee(employeeId, actorContext)
@@ -314,6 +373,7 @@ function MyAttendanceRoute() {
       visit.startTime <= localNow.time,
   );
   const policy = attendanceService.getPolicy();
+  const clockedDayTargetMinutes = Math.round(policy.standardDailyHours * 60);
   const locations = attendanceService.getClockInLocations();
   const summary = attendanceService.getMonthlySummary(employeeId, monthPrefix, actorContext);
   const corrections = attendanceService.getCorrectionsForEmployee(employeeId, actorContext);
@@ -330,7 +390,15 @@ function MyAttendanceRoute() {
     .getLeaveRequestsForEmployee(employeeId, actorContext)
     .filter((item) => isEffectiveLeave(item));
   const monthlyRows = monthDays
-    .filter((day) => day <= new Date())
+    .filter(
+      (day) =>
+        format(day, "yyyy-MM-dd") <= todayKey ||
+        publicHolidayOn(
+          holidayCalendar.data ?? [],
+          format(day, "yyyy-MM-dd"),
+          currentUser.currentEmployee?.location,
+        ),
+    )
     .map((day) => {
       const date = format(day, "yyyy-MM-dd");
       const record = records.find((item) => item.date === date);
@@ -365,12 +433,10 @@ function MyAttendanceRoute() {
         }, 0),
       );
       const dayCredit = attendanceDayCredit({
-        actualWorkHours: recordedWorkingHours(record),
+        actualWorkHours: recordedAttendanceHours(record),
         standardDailyHours: policy.standardDailyHours,
         clockIn: record?.clockIn,
         clockOut: record?.clockOut,
-        breakStart: policy.breakStart,
-        breakMinutes: record?.breakMinutes ?? policy.defaultBreakMinutes,
         approvedIntervals: [
           ...visitsForDay.map((visit) => ({ startTime: visit.startTime, endTime: visit.endTime })),
           ...awayForDay
@@ -383,6 +449,8 @@ function MyAttendanceRoute() {
         paidLeaveFraction,
         approvedRemoteWork: remoteWork,
       });
+      const hasApprovedCredit =
+        paidLeaveFraction > 0 || remoteWork || dayCredit.approvedActivityHours > 0;
       const activities = [
         ...visitsForDay.map((visit) => ({
           label: `Official visit ${visit.startTime}–${visit.endTime}`,
@@ -414,6 +482,7 @@ function MyAttendanceRoute() {
           ),
           dayCredit,
           activities,
+          hasApprovedCredit,
           virtual: false,
         };
       return {
@@ -434,6 +503,7 @@ function MyAttendanceRoute() {
         ),
         dayCredit,
         activities,
+        hasApprovedCredit,
         clockIn: undefined,
         clockOut: undefined,
         breakMinutes: 0,
@@ -496,7 +566,7 @@ function MyAttendanceRoute() {
         ? ""
         : (record.clockOut ??
             (record.clockIn
-              ? flexibleOfficeSchedule(record.clockIn, null, policy.standardDailyHours, policy)
+              ? flexibleAttendanceSchedule(record.clockIn, null, policy.standardDailyHours, policy)
                   .expectedOut
               : policy.expectedClockOut)),
     );
@@ -799,7 +869,7 @@ function MyAttendanceRoute() {
         )}
         <DashboardCharts scope="self" />
 
-        <Tabs defaultValue="attendance">
+        <Tabs value={activeTab} onValueChange={setActiveTab}>
           <TabsList>
             <TabsTrigger value="attendance">Attendance</TabsTrigger>
             <TabsTrigger value="site-visits">Visits ({siteVisits.length})</TabsTrigger>
@@ -825,30 +895,17 @@ function MyAttendanceRoute() {
             </div>
 
             <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
-              <h3 className="text-lg font-semibold">{format(currentMonth, "MMMM yyyy")}</h3>
+              <h3 id="attendance-records" className="scroll-mt-24 text-lg font-semibold">
+                {format(currentMonth, "MMMM yyyy")}
+              </h3>
               <div className="flex gap-2">
-                <Button
-                  variant="outline"
-                  onClick={() =>
-                    setCurrentMonth(
-                      startOfMonth(
-                        new Date(currentMonth.getFullYear(), currentMonth.getMonth() - 1),
-                      ),
-                    )
-                  }
-                >
+                <Button variant="outline" onClick={() => changeMonth(-1)}>
                   Previous
                 </Button>
                 <Button
                   variant="outline"
-                  disabled={format(currentMonth, "yyyy-MM") >= format(new Date(), "yyyy-MM")}
-                  onClick={() =>
-                    setCurrentMonth(
-                      startOfMonth(
-                        new Date(currentMonth.getFullYear(), currentMonth.getMonth() + 1),
-                      ),
-                    )
-                  }
+                  disabled={monthPrefix >= todayKey.slice(0, 7)}
+                  onClick={() => changeMonth(1)}
                 >
                   Next
                 </Button>
@@ -864,7 +921,7 @@ function MyAttendanceRoute() {
                       <TableHead>Status</TableHead>
                       <TableHead>Clock In</TableHead>
                       <TableHead>Clock Out</TableHead>
-                      <TableHead>Day total</TableHead>
+                      <TableHead>Clocked time</TableHead>
                       <TableHead>Mode</TableHead>
                       <TableHead>Approved activity</TableHead>
                       <TableHead className="text-right">Action</TableHead>
@@ -888,9 +945,16 @@ function MyAttendanceRoute() {
                     )}
                     {approvedAwayQuery.isSuccess &&
                       monthlyRows.map((row) => {
+                        const holiday = publicHolidayOn(
+                          holidayCalendar.data ?? [],
+                          row.date,
+                          currentUser.currentEmployee?.location,
+                        );
                         const correction = correctionByRecord.get(row.id);
+                        const clockedMinutes = clockedAttendanceMinutes(row);
                         const canCorrect =
                           row.date < todayKey &&
+                          !holiday &&
                           (!currentUser.currentEmployee?.startDate ||
                             row.date >= currentUser.currentEmployee.startDate) &&
                           !("officeExceptionLabel" in row && row.officeExceptionLabel) &&
@@ -898,11 +962,21 @@ function MyAttendanceRoute() {
                             row.status,
                           );
                         return (
-                          <TableRow key={row.date}>
+                          <TableRow
+                            key={row.date}
+                            id={row.date === search.day ? "attendance-record" : undefined}
+                            tabIndex={row.date === search.day ? -1 : undefined}
+                            className={row.date === search.day ? "bg-primary/10" : undefined}
+                          >
                             <TableCell>
                               <span className="font-medium">
                                 {format(parseISO(row.date), "dd MMM")}
                               </span>
+                              {holiday && (
+                                <span className="mt-1 block text-xs font-semibold text-primary">
+                                  Public holiday · {holiday.name}
+                                </span>
+                              )}
                               <span className="ml-2 text-xs text-muted-foreground">
                                 {format(parseISO(row.date), "EEE")}
                               </span>
@@ -910,26 +984,33 @@ function MyAttendanceRoute() {
                             <TableCell>
                               <Badge variant={statusVariant(row.status)}>
                                 {("officeExceptionLabel" in row && row.officeExceptionLabel) ||
-                                  row.status}
+                                  (holiday &&
+                                  !row.clockIn &&
+                                  !row.clockOut &&
+                                  !["On Leave", "Half-day Leave"].includes(row.status)
+                                    ? "Holiday"
+                                    : row.status)}
                               </Badge>
                             </TableCell>
                             <TableCell>{row.clockIn ?? "—"}</TableCell>
                             <TableCell>{row.clockOut ?? "—"}</TableCell>
-                            <TableCell>
-                              {row.dayCredit.creditedHours
-                                ? `${row.dayCredit.creditedHours}h`
-                                : "—"}
-                              {row.dayCredit.complete && (
-                                <span className="block text-xs text-emerald-700">Complete</span>
-                              )}
-                              {row.dayCredit.approvedActivityHours > 0 && (
-                                <span className="block text-xs text-muted-foreground">
-                                  {row.dayCredit.officeWorkHours}h recorded work +{" "}
-                                  {row.dayCredit.approvedActivityHours}h approved
-                                  {row.dayCredit.policyTopupHours > 0 &&
-                                    ` + ${row.dayCredit.policyTopupHours}h standard-day credit`}
-                                </span>
-                              )}
+                            <TableCell className="whitespace-nowrap tabular-nums">
+                              <span
+                                className={
+                                  clockedMinutes !== null &&
+                                  isGreenWorkday(clockedMinutes / 60, policy.standardDailyHours)
+                                    ? "font-semibold text-emerald-700 dark:text-emerald-300"
+                                    : undefined
+                                }
+                              >
+                                {clockedMinutes === null
+                                  ? "—"
+                                  : formatWorkedMinutes(clockedMinutes)}
+                              </span>
+                              {clockedMinutes !== null &&
+                                clockedMinutes >= clockedDayTargetMinutes && (
+                                  <span className="block text-xs text-emerald-700">Goal met</span>
+                                )}
                             </TableCell>
                             <TableCell>{row.workMode ?? "—"}</TableCell>
                             <TableCell className="text-xs">
@@ -942,6 +1023,15 @@ function MyAttendanceRoute() {
                                   {activity.label}
                                 </a>
                               ))}
+                              {row.hasApprovedCredit && row.dayCredit.creditedHours > 0 && (
+                                <span className="block text-muted-foreground">
+                                  {formatWorkedMinutes(
+                                    Math.round(row.dayCredit.creditedHours * 60),
+                                  )}{" "}
+                                  credited
+                                  {row.dayCredit.complete && " · Complete"}
+                                </span>
+                              )}
                             </TableCell>
                             <TableCell className="text-right">
                               <div className="flex flex-wrap items-center justify-end gap-2">

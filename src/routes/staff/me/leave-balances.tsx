@@ -279,7 +279,7 @@ function LeaveBalancesRoute() {
         currentUser.getActorContext(),
       );
       refreshData();
-      toast.success("Leave request withdrawn");
+      toast.success("Leave request cancelled");
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "Failed to withdraw request");
     } finally {
@@ -347,7 +347,7 @@ function LeaveBalancesRoute() {
             className="text-destructive hover:text-destructive"
             onClick={() => setWithdrawTarget(request)}
           >
-            Withdraw
+            Cancel request
           </Button>
         )}
         {canAmend && (
@@ -481,6 +481,9 @@ function LeaveBalancesRoute() {
                   annualBalance.carryRemaining ?? annualBalance.carriedForward,
                 ],
                 ["Pending approval", annualBalance.pending],
+                ...((annualBalance.reservedForNextYear ?? 0) > 0
+                  ? [["Reserved for next year", annualBalance.reservedForNextYear ?? 0]]
+                  : []),
                 ["Projected remaining", annualBalance.projectedAvailable],
               ].map(([label, value]) => (
                 <div key={String(label)} className="p-5 sm:p-6">
@@ -894,7 +897,7 @@ function LeaveBalancesRoute() {
       >
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>Withdraw this leave request?</AlertDialogTitle>
+            <AlertDialogTitle>Cancel this leave request?</AlertDialogTitle>
             <AlertDialogDescription>
               This request will be removed from the approval queue. You can submit a new request
               later if you still need the time off.
@@ -902,7 +905,7 @@ function LeaveBalancesRoute() {
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel>Keep request</AlertDialogCancel>
-            <AlertDialogAction onClick={confirmWithdraw}>Withdraw</AlertDialogAction>
+            <AlertDialogAction onClick={confirmWithdraw}>Cancel request</AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>

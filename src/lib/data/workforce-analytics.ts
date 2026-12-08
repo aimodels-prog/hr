@@ -41,8 +41,10 @@ export interface WorkforceAnalytics {
   startDate: string;
   endDate: string;
   dailyHours: number;
-  /** The configured weekly target for this employee, not a fixed UI constant. */
+  /** Weekly Attendance dashboard target, separate from contracted and payroll hours. */
   weeklyGoalHours?: number;
+  /** Weekly Attendance uses its own standard; do not reuse it for payroll or monthly reports. */
+  weeklyAttendanceDays?: AnalyticsDay[];
   weekStartDay?: number;
   workingDays?: number[];
   days: AnalyticsDay[];
@@ -224,7 +226,7 @@ export function calculateAttendanceAnalytics(input: {
   employees: AnalyticsEmployee[];
   workingDays: number[];
   dailyHours: number;
-  holidays: { date: string; locationId: string | null }[];
+  holidays: { date: string; locationId: string | null; creditedHours?: string | number | null }[];
   leave: {
     employeeId: string;
     startDate: string;
@@ -331,6 +333,18 @@ export function calculateAttendanceAnalytics(input: {
         workingDay &&
         !holidays.has(`all:${date}`) &&
         !holidays.has(`${employee.locationId}:${date}`);
+      const holiday =
+        workingDay && tracked
+          ? (input.holidays.find(
+              (item) => item.date === date && item.locationId === employee.locationId,
+            ) ?? input.holidays.find((item) => item.date === date && item.locationId === null))
+          : undefined;
+      if (holiday) {
+        const hours =
+          holiday.creditedHours == null ? input.dailyHours : Number(holiday.creditedHours);
+        day.attendanceTarget += hours;
+        day.attendanceCredit += hours;
+      }
       if (scheduledWorkday) {
         // Approved paid leave and remote work satisfy the day's attendance target.
         // Unpaid leave is authorised but excluded from both sides of the comparison.

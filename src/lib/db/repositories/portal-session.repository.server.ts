@@ -1,6 +1,11 @@
 import "@tanstack/react-start/server-only";
 import { syncEmployeeAttendanceTracking } from "./attendance-tracking.repository.server.ts";
 import { restoreConfirmedSupervisorAccess } from "./supervisor-access.repository.server.ts";
+import { employmentCalendarDate } from "../../data/employment-change-policy.ts";
+import {
+  hasRequiredPersonalDetails,
+  statusWhenReadyForStaffRequests,
+} from "../../data/staff-request-readiness.ts";
 
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { and, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
@@ -17,6 +22,7 @@ import { getDatabaseClient } from "../client.ts";
 import { departments, employmentTypes, locations, positions } from "../schema/master-data.ts";
 import { employees, roles, userRoles, users } from "../schema/employee.ts";
 import { onboardingCases, onboardingTasks } from "../schema/onboarding-offboarding.ts";
+import { appSettings } from "../schema/organisation.ts";
 import {
   auditEvents,
   notifications,
@@ -674,6 +680,57 @@ async function findOrCreatePortalUser(
         reason: "Verified VIA Portal identity linked to the existing employee record",
         riskLevel: "High",
       });
+    }
+
+    // Staff who were waiting only for paperwork, or who have now reached their
+    // confirmed start date, don't need to re-enter details after signing in.
+    if (
+      employee.status === "Onboarding" &&
+      employee.employmentConfirmationStatus === "Confirmed" &&
+      employee.lineManagerId &&
+      hasRequiredPersonalDetails(employee)
+    ) {
+      const [settings] = await tx
+        .select({ timezone: appSettings.timezone })
+        .from(appSettings)
+        .where(eq(appSettings.organisationId, organisationId))
+        .limit(1);
+      const status = statusWhenReadyForStaffRequests(
+        employee,
+        true,
+        employmentCalendarDate(settings?.timezone ?? "UTC"),
+      );
+      if (status) {
+        const [updated] = await tx
+          .update(employees)
+          .set({
+            status,
+            updatedAt: new Date(),
+            updatedBy: activeUser.id,
+            recordVersion: sql`${employees.recordVersion} + 1`,
+          })
+          .where(eq(employees.id, employee.id))
+          .returning();
+        if (!updated) throw new Error("The employee's request access could not be updated.");
+        await tx.insert(auditEvents).values({
+          organisationId,
+          actorUserId: activeUser.id,
+          actorEmployeeId: employee.id,
+          actorDisplayName: identity.name,
+          activeRole: "Employee",
+          actorRoles: ["Employee"],
+          action: "staff-requests-ready",
+          module: "core-hr",
+          entityType: "employee",
+          entityId: employee.id,
+          beforeSummary: { status: employee.status },
+          afterSummary: { status },
+          reason:
+            "Staff request access updated automatically at verified sign-in from the confirmed employment and personal records.",
+          riskLevel: "Medium",
+        });
+        employee = updated;
+      }
     }
     // Do not make a newly registering, still-onboarding person an approver.
     // Keep these HR-confirmed email links pending until their account is eligible.

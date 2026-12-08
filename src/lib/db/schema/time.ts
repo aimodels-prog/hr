@@ -551,6 +551,7 @@ export const attendanceCorrectionStatus = pgEnum("attendance_correction_status",
   "Pending HR",
   "Approved",
   "Rejected",
+  "Cancelled",
 ]);
 export const attendanceCorrections = pgTable(
   "attendance_corrections",
@@ -694,6 +695,7 @@ export const overtimeClaimStatus = pgEnum("overtime_claim_status", [
   "Approved",
   "Rejected",
   "Corrected",
+  "Cancelled",
 ]);
 export const overtimeClaims = pgTable(
   "overtime_claims",
@@ -755,7 +757,9 @@ export const overtimeClaims = pgTable(
     index("overtime_claims_org_date_idx").on(table.organisationId, table.date),
     uniqueIndex("overtime_claims_employee_date_active_unique")
       .on(table.employeeId, table.date)
-      .where(sql`${table.archivedAt} IS NULL AND ${table.status} NOT IN ('Rejected', 'Corrected')`),
+      .where(
+        sql`${table.archivedAt} IS NULL AND ${table.status} IN ('Pending Pre-authorisation', 'Pre-authorised', 'Pending Manager', 'Pending HR', 'Approved')`,
+      ),
     check("overtime_claims_hours_range", sql`${table.hours} > 0 AND ${table.hours} <= 24`),
     check("overtime_claims_reason_not_blank", sql`btrim(${table.reason}) <> ''`),
     check(

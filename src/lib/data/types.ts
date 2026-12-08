@@ -28,9 +28,11 @@ export interface MasterRecord extends BaseRecord {
   name: string;
   code?: string | undefined;
   description?: string | undefined;
+  departmentId?: string | undefined;
   isActive: boolean;
   orderIndex: number;
   date?: string | undefined;
+  creditedHours?: number | undefined;
   latitude?: number | undefined;
   longitude?: number | undefined;
   radiusMeters?: number | undefined;
@@ -185,7 +187,7 @@ export interface Employee extends BaseRecord {
 export interface ProfileChangeRequest extends BaseRecord {
   employeeId: RecordId;
   changes: Partial<Employee>;
-  status: "Pending" | "Approved" | "Rejected";
+  status: "Pending" | "Approved" | "Rejected" | "Cancelled";
   requestedBy: string;
   reviewerId?: string | undefined;
   reviewedAt?: string | undefined;
@@ -207,7 +209,7 @@ export type DocumentType =
   | "insurance_benefits"
   | "other";
 export type DocumentVisibility = "Public" | "Restricted";
-export type DocumentStatus = "Pending Verification" | "Valid" | "Rejected" | "Replaced"; // Missing and Expiring/Expired will be computed dynamically
+export type DocumentStatus = "Pending Verification" | "Valid" | "Rejected" | "Replaced" | "On file"; // Missing and Expiring/Expired will be computed dynamically
 
 export interface EmployeeDocument extends BaseRecord {
   requirementId?: string | undefined;
@@ -333,6 +335,7 @@ export const MARITAL_STATUS_OPTIONS = [
 export type MaritalStatus = (typeof MARITAL_STATUS_OPTIONS)[number];
 
 export interface Candidate extends BaseRecord {
+  firstViewedAt?: string | undefined;
   firstName: string;
   lastName: string;
   email: string;
@@ -645,6 +648,7 @@ export interface CandidateVacancyMatch extends BaseRecord {
 }
 
 export interface CandidateApplication extends BaseRecord {
+  shortlistFolderId?: string | undefined;
   referenceId: string;
   candidateId: RecordId;
   vacancyId: RecordId;

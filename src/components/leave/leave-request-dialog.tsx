@@ -1,5 +1,6 @@
 import { SafeForm } from "@/components/ui/safe-form";
 import { useState, useMemo, useEffect } from "react";
+import { useQuery } from "@tanstack/react-query";
 import {
   Dialog,
   DialogContent,
@@ -30,6 +31,7 @@ import { SearchableSelect } from "@/components/ui/searchable-select";
 import { Textarea } from "@/components/ui/textarea";
 import { Checkbox } from "@/components/ui/checkbox";
 import { LeaveService } from "@/lib/data/leave-service";
+import { quoteAnnualLeaveFn } from "@/lib/server-functions/leave.server";
 import { SettingsService } from "@/lib/data/settings-service";
 import { siteVisitLocalNow } from "@/lib/data/site-visit";
 import { leaveNoticeAssessment } from "@/lib/data/leave-notice";
@@ -182,11 +184,46 @@ export function LeaveRequestDialog({
     endDate &&
     leaveYearForDate(startDate, leaveYearStart) !== leaveYearForDate(endDate, leaveYearStart),
   );
+  const needsAnnualQuote = Boolean(
+    open &&
+    settingsReady &&
+    startDate &&
+    endDate &&
+    startDate <= endDate &&
+    !crossesLeaveYear &&
+    selectedPolicy?.type === "Annual" &&
+    selectedPolicy.scope === "Annual" &&
+    selectedPolicy.consumesBalance,
+  );
+  const funding = useQuery({
+    queryKey: ["annual-leave-funding", currentUser.id, employeeId, policyId, startDate, endDate],
+    queryFn: () =>
+      quoteAnnualLeaveFn({
+        data: {
+          actor: {
+            actorId: currentUser.id,
+            activeRole: currentUser.activeRole,
+            ...(currentUser.workspaceEmail ? { actorEmail: currentUser.workspaceEmail } : {}),
+          },
+          policyId,
+          startDate,
+          endDate,
+        },
+      }),
+    enabled: needsAnnualQuote,
+    staleTime: 0,
+  });
+  const quote = needsAnnualQuote ? funding.data : undefined;
+  const available = needsAnnualQuote
+    ? quote?.available
+    : balance?.policyId === policyId
+      ? balance.projectedAvailable
+      : undefined;
   const exceedsAllowance = Boolean(
     selectedPolicy?.consumesBalance &&
     workingDays > 0 &&
     (selectedPolicy.scope === "Annual" || selectedPolicy.scope === "Ledger"
-      ? workingDays > (balance?.projectedAvailable ?? 0)
+      ? (!needsAnnualQuote || quote !== undefined) && workingDays > (available ?? 0)
       : workingDays > selectedPolicy.baseEntitlementDays),
   );
   const needsSpecialRoute = Boolean(
@@ -195,7 +232,7 @@ export function LeaveRequestDialog({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!settingsReady) return;
+    if (!settingsReady || (needsAnnualQuote && !funding.isSuccess && !useSpecialRoute)) return;
     if (!policyId || !startDate || !endDate) {
       toast.error("Please fill in all required fields.");
       return;
@@ -495,13 +532,36 @@ export function LeaveRequestDialog({
                 )}
                 {selectedPolicy?.consumesBalance &&
                   (selectedPolicy.scope === "Annual" || selectedPolicy.scope === "Ledger") &&
-                  balance?.policyId === policyId &&
+                  available !== undefined &&
                   workingDays > 0 && (
                     <span className="font-normal text-muted-foreground">
-                      · {balance.projectedAvailable} days available
+                      · {available} {`days available${quote ? ` for ${quote.leaveYear}` : ""}`}
                     </span>
                   )}
               </p>
+              {quote?.advance && !needsSpecialRoute && (
+                <p className="text-sm text-muted-foreground">
+                  This booking uses your {quote.leaveYear} allowance and any eligible carry-forward.
+                </p>
+              )}
+              {needsAnnualQuote && funding.isPending && (
+                <p className="text-sm text-muted-foreground" role="status">
+                  Checking your leave balance…
+                </p>
+              )}
+              {needsAnnualQuote && funding.isError && (
+                <p className="text-sm text-destructive" role="alert">
+                  Couldn’t check your leave balance.{" "}
+                  <Button
+                    type="button"
+                    variant="link"
+                    className="h-auto p-0"
+                    onClick={() => void funding.refetch()}
+                  >
+                    Try again
+                  </Button>
+                </p>
+              )}
               {needsSpecialRoute && (
                 <p
                   className="rounded-md border border-amber-200 bg-amber-50 p-2 text-sm text-amber-900"
@@ -579,9 +639,7 @@ export function LeaveRequestDialog({
                     <div className="grid grid-cols-3 gap-2 text-sm text-center">
                       <div className="bg-background p-2 rounded border">
                         <div className="text-muted-foreground text-xs mb-1">Available</div>
-                        <div className="font-semibold text-lg">
-                          {balance?.projectedAvailable || 0}
-                        </div>
+                        <div className="font-semibold text-lg">{available ?? "—"}</div>
                       </div>
                       <div className="bg-background p-2 rounded border">
                         <div className="text-muted-foreground text-xs mb-1">Requested</div>
@@ -590,7 +648,7 @@ export function LeaveRequestDialog({
                       <div className="bg-background p-2 rounded border border-primary/50">
                         <div className="text-muted-foreground text-xs mb-1">Remaining</div>
                         <div className="font-semibold text-lg text-primary">
-                          {(balance?.projectedAvailable || 0) - workingDays}
+                          {available === undefined ? "—" : available - workingDays}
                         </div>
                       </div>
                     </div>
@@ -714,6 +772,7 @@ export function LeaveRequestDialog({
               disabled={
                 isSubmitting ||
                 !settingsReady ||
+                (needsAnnualQuote && !funding.isSuccess && !useSpecialRoute) ||
                 workingDays <= 0 ||
                 Boolean(selectedPolicy?.requiresAttachment && !attachment) ||
                 (handoverRequired && !handoverContactId)

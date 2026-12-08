@@ -38,6 +38,51 @@ async function figures(
 }
 const shown = (value: number) => value.toLocaleString("en-US", { maximumFractionDigits: 1 });
 
+test("staff dashboard cards open the same reporting period and its source records", async ({
+  page,
+}) => {
+  await page.goto("/staff");
+  await preview(page, "Employee");
+  const insights = page.getByRole("region", { name: "My working hours" });
+  await insights.getByLabel("Chart period").selectOption("7");
+  const data = await figures(page, "self", 7);
+  const completion = insights.getByRole("link", { name: /^View attendance completion:/ });
+
+  // The info icon remains independent of the card navigation.
+  await insights.getByRole("button", { name: "About Attendance completion" }).click();
+  await expect(page.getByText("Completed days; paid leave and remote work count")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await completion.focus();
+  await page.keyboard.press("Enter");
+  await expect(page).toHaveURL(/\/staff\/me\/attendance\?days=7#attendance-performance$/);
+  await expect(page.getByRole("region", { name: "My attendance vs expected" })).toBeFocused();
+
+  await insights.getByRole("link", { name: /^View credited \/ expected:/ }).click();
+  await expect(page).toHaveURL(/\?days=7#attendance-hours-breakdown$/);
+  const breakdown = page.getByRole("region", { name: "Credited and expected hours" });
+  await expect(breakdown).toBeFocused();
+  await expect(breakdown.getByRole("columnheader", { name: "Credited" })).toBeVisible();
+  await expect(breakdown.getByRole("columnheader", { name: "Expected" })).toBeVisible();
+
+  await insights.getByRole("link", { name: /^View days needing review:/ }).click();
+  await expect(page).toHaveURL(/\?days=7#attendance-review-days$/);
+  const review = page.getByRole("region", { name: "Days needing review", exact: true });
+  const flaggedDays = data.days.filter((day) => day.review || day.missing);
+  await expect(review).toBeFocused();
+  await expect(review.getByRole("link")).toHaveCount(flaggedDays.length);
+  if (flaggedDays.length) {
+    const date = flaggedDays[0]!.date;
+    await review.getByRole("link").first().click();
+    expect(new URL(page.url()).searchParams.get("day")).toBe(date);
+    await expect(page.locator("#attendance-record")).toBeFocused();
+  } else {
+    await expect(review.getByText("No days need review in this period.")).toBeVisible();
+  }
+
+  await insights.getByRole("link", { name: /^View annual leave remaining:/ }).click();
+  await expect(page).toHaveURL(/\/staff\/me\/leave-balances$/);
+});
+
 test("HR opens daily clock-ins from the dashboard and can review another date", async ({
   page,
 }) => {

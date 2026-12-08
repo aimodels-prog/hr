@@ -6,6 +6,7 @@ import { attendancePolicies, timesheetSettings } from "../schema/time.ts";
 import { auditEvents } from "../schema/system.ts";
 import type { AuditActorContext } from "./master-data.repository.server.ts";
 import { VIA_OFFICE_SCHEDULE } from "../../data/office-schedule.ts";
+import { STANDARD_WORKWEEK_HOURS } from "../../data/working-hours.ts";
 
 type Transaction = Parameters<
   Parameters<ReturnType<typeof getDatabaseClient>["transaction"]>[0]
@@ -93,7 +94,7 @@ export async function syncWorkingHours(
         standardDailyHours: value,
         weeklyPeriodStartDay: company?.workingDays[0] ?? 1,
         submissionDeadlineDays: 2,
-        overtimeThresholdWeekly: company?.standardWeeklyHours ?? "40",
+        overtimeThresholdWeekly: company?.standardWeeklyHours ?? String(STANDARD_WORKWEEK_HOURS),
         payrollLockBehaviour: "Manual by HR",
         attendanceVarianceToleranceHours: "0.25",
         createdBy: actor.userId,

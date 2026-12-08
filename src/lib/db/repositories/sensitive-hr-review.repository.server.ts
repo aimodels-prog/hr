@@ -81,7 +81,6 @@ export async function listSensitiveHrReviewsForActor(
         eq(hrIndependentReviewAssignments.organisationId, organisationId),
         eq(hrIndependentReviewAssignments.reviewerEmployeeId, actor.employeeId),
         inArray(hrIndependentReviewAssignments.module, [
-          "Document",
           "Training Certificate",
           "Employment Confirmation",
         ]),

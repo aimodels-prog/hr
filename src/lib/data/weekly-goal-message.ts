@@ -1,78 +1,83 @@
 import type { AnalyticsDay } from "./workforce-analytics.ts";
 
+export {
+  STANDARD_WORKDAY_HOURS as WEEKLY_ATTENDANCE_DAY_HOURS,
+  STANDARD_WORKWEEK_HOURS as WEEKLY_ATTENDANCE_GOAL_HOURS,
+} from "./working-hours.ts";
+
 export type WeeklyGoalState =
   "needs-review" | "new-week" | "behind" | "on-track" | "approved-time" | "goal-met" | "above-goal";
 
 const leads: Record<WeeklyGoalState, readonly string[]> = {
   "needs-review": [
-    "One or more days need a check before this week's result is final.",
-    "Your weekly picture may change when the highlighted day is resolved.",
-    "Let's make sure every day is accounted for before judging your progress.",
-    "A record is missing or waiting for review; your total is provisional.",
-    "Your hours may not tell the full story yet. Check the day needing attention.",
-    "A pending record could change your weekly total.",
-    "There's an attendance detail to review before this week is complete.",
-    "Your progress will update when the outstanding record is confirmed.",
+    "Let's make sure your time is counted.",
+    "A day needs a closer look.",
+    "Make sure every day is accounted for.",
+    "Check your records before judging your pace.",
+    "Your hours may not tell the full story yet.",
+    "Check the day that's still unresolved.",
+    "Give your attendance a quick check.",
+    "Your weekly total isn't final yet.",
   ],
   "new-week": [
-    "A fresh week starts here. Your progress will build as time is recorded.",
-    "Your new weekly goal is ready. One day at a time.",
-    "It's a new week, and your attendance view is ready.",
-    "Your weekly total starts with the first recorded day.",
-    "This week's progress begins with the next confirmed record.",
-    "A new week gives you a clear view of the hours ahead.",
-    "Your time will appear here as the week takes shape.",
-    "Here is your starting point for the week.",
+    "A fresh week. One day at a time.",
+    "Start steady. The hours will add up.",
+    "Here's to a steady week ahead.",
+    "Take the week one workday at a time.",
+    "Start with the day in front of you.",
+    "New week, new chance to find your rhythm.",
+    "Set a pace that works for you.",
+    "A new week starts with your first recorded day.",
   ],
   behind: [
-    "You're a little behind your usual pace, but the week is still open.",
-    "Your remaining days can still change this week's picture.",
-    "This is a progress check, not a final result.",
-    "Your current total is below the completed-day pace; there is still time.",
-    "Keep an eye on your remaining hours as the week continues.",
-    "Your next confirmed day will update this picture.",
-    "There is room to build on your current weekly total.",
-    "The week is still in progress. Your hours will keep updating.",
+    "A little behind pace? Start with your records.",
+    "Below pace for now. Check what’s been counted.",
+    "Behind pace doesn’t mean the week is decided.",
+    "Start with what’s recorded, then look ahead.",
+    "Check the daily breakdown for any gaps.",
+    "Below pace? See which days make up your total.",
+    "Take a look at the days behind your total.",
+    "Check your hours before deciding what’s next.",
   ],
   "on-track": [
-    "You're on track this week. Keep it going.",
-    "Your recorded time is keeping pace with the week.",
-    "You're on pace for your {goal} target.",
-    "You're moving steadily toward your weekly goal.",
-    "Another day recorded, and your goal is in sight.",
-    "Your attendance is building a solid week.",
-    "You've made a good start toward this week's goal.",
-    "Your progress is looking steady so far.",
+    "Nice pace. Keep it up.",
+    "A steady week is taking shape.",
+    "You're building toward your goal. Keep going.",
+    "A good rhythm makes for a strong week.",
+    "You're keeping pace. One day at a time.",
+    "Solid progress toward your {goal} goal.",
+    "You've made a good start. Build on it.",
+    "Keep this rhythm. You're on track.",
   ],
   "approved-time": [
-    "Your approved time is included in this week's progress.",
-    "Work and eligible approved time are both reflected here.",
-    "Your weekly total accounts for approved time as well as recorded work.",
-    "The time approved for this week is part of your goal progress.",
-    "Your attendance view includes the time already approved.",
-    "Eligible approved time is reflected in your weekly total.",
-    "Approved time is counted without inventing a machine punch.",
-    "Your work and approved time are shown together in this total.",
+    "Your approved time counts toward your goal.",
+    "Your week includes approved time, too.",
+    "Both work and approved time count here.",
+    "Your approved time is already counted.",
+    "See where approved time fits into your week.",
+    "Approved time is part of this week's progress.",
+    "Your total includes more than clocked hours.",
+    "Your goal reflects work and eligible approved time.",
   ],
   "goal-met": [
-    "Goal reached! You've completed your weekly target. 🏆",
-    "You did it—your weekly goal is complete. 🏆",
-    "Your weekly target is complete. Well done!",
-    "That's your weekly target accounted for. Nice work.",
-    "You've reached the mark for this week. 🏆",
-    "Weekly goal achieved—your time is accounted for.",
-    "Your week has reached its target. Well done!",
-    "A complete weekly goal is now on your record. 🏆",
+    "You made it. Well done!",
+    "That's your weekly goal in the books.",
+    "A strong week. Take the win.",
+    "You hit your target. Nice work!",
+    "Goal complete. Well done this week.",
+    "You reached your {goal} goal!",
+    "That’s a milestone worth celebrating.",
+    "Your weekly goal is complete. Enjoy the win.",
   ],
   "above-goal": [
-    "Your weekly total is above the goal; the full amount stays visible.",
-    "You've passed your weekly target, and every recorded hour is shown.",
-    "Goal met—with additional time accounted for this week.",
-    "Your target is complete, and every additional hour remains visible.",
-    "You've recorded more than the weekly target.",
-    "Your week is above goal; this does not automatically mean overtime.",
-    "The goal is complete, with additional recorded time visible.",
-    "Your weekly total continues to show all confirmed time beyond the target.",
+    "Goal met. Every credited hour still counts.",
+    "You reached your goal. Here’s your full total.",
+    "Well done. Your weekly target is complete.",
+    "You hit {goal}. See your full week at a glance.",
+    "Nice work reaching your weekly goal.",
+    "Your goal is complete. Take the win.",
+    "You made it. Here’s where your week stands.",
+    "Weekly target reached. Well done!",
   ],
 };
 
@@ -98,7 +103,7 @@ function dateOrdinal(date: string): number {
   return Math.floor(Date.parse(`${date}T12:00:00Z`) / 86_400_000);
 }
 
-function weekStart(date: string, startDay: number): string {
+export function attendanceWeekStart(date: string, startDay: number): string {
   const day = new Date(`${date}T12:00:00Z`);
   day.setUTCDate(day.getUTCDate() - ((day.getUTCDay() - startDay + 7) % 7));
   return day.toISOString().slice(0, 10);
@@ -120,7 +125,7 @@ export function weeklyGoalMessage(input: {
   dailyHours?: number;
   employeeId: string;
 }) {
-  const start = weekStart(input.today, input.weekStartDay);
+  const start = attendanceWeekStart(input.today, input.weekStartDay);
   const days = input.days.filter((day) => day.date >= start && day.date <= input.today);
   const worked = days.reduce((sum, day) => sum + day.worked, 0);
   // Attendance credit includes paid leave, remote work and approved duty. Actual

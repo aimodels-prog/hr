@@ -46,12 +46,23 @@ export interface DailyAttendanceReconciliation {
 
 export interface TimesheetAttendanceReconciliation {
   generatedAt: string;
+  expectedWorkHours?: number;
+  periodSummary?: TimesheetPeriodSummary;
   toleranceHours: number;
   attendanceHours: number;
   timesheetWorkHours: number;
   varianceHours: number;
   unresolvedCount: number;
   days: DailyAttendanceReconciliation[];
+}
+
+export interface TimesheetPeriodSummary {
+  workedHours: number;
+  paidLeaveHours: number;
+  unpaidLeaveHours: number;
+  holidayHours: number;
+  creditedHours: number;
+  requiredWorkHours: number;
 }
 
 export interface TimesheetPeriod extends BaseRecord {

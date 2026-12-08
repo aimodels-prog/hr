@@ -135,6 +135,7 @@ export class MasterDataService {
         collection,
         input: {
           ...this.toServerMasterDataInput(input),
+          departmentId: input.departmentId,
           name: input.name,
           isActive: input.isActive,
           orderIndex: input.orderIndex,
@@ -356,6 +357,7 @@ export class MasterDataService {
       isActive: input.isActive,
       orderIndex: input.orderIndex,
       date: input.date,
+      creditedHours: input.creditedHours,
       latitude: input.latitude,
       longitude: input.longitude,
       radiusMeters: input.radiusMeters,
@@ -431,6 +433,13 @@ export class MasterDataService {
       const parsed = new Date(`${date}T00:00:00Z`);
       if (Number.isNaN(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== date) {
         throw new Error("Holiday date is invalid.");
+      }
+      const hours = record["creditedHours"];
+      if (
+        hours !== undefined &&
+        (typeof hours !== "number" || !Number.isFinite(hours) || hours < 0 || hours > 24)
+      ) {
+        throw new Error("Holiday credit must be between 0 and 24 hours.");
       }
     }
   }

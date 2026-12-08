@@ -1048,7 +1048,7 @@ export class OvertimeService {
     if (claim.status === "Approved" && claim.compensationType === "TOIL" && !claim.toilCreditedAt) {
       try {
         const leaveService = new LeaveService();
-        const standardDailyHours = new TimesheetService().getSettings().standardDailyHours || 8;
+        const standardDailyHours = new TimesheetService().getSettings().standardDailyHours;
         const days = claim.hours / standardDailyHours;
         // A single-step (manager-only) claim can finalize entirely under a Line Manager's
         // authority, who won't hold LeaveService's own HR/Super-Admin gate on granting balance -

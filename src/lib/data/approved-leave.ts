@@ -153,6 +153,7 @@ export function timesheetAbsences(input: {
   workingDays: readonly number[];
   dailyHours: number;
   holidays: ReadonlySet<string>;
+  holidayCredits?: ReadonlyMap<string, number>;
   leave: readonly ApprovedLeaveDates[];
 }) {
   const entries = new Map<string, TimesheetEntry>();
@@ -201,8 +202,9 @@ export function timesheetAbsences(input: {
         isHoliday: true,
         notes: "Public holiday",
       };
-      holiday.hours[date] = input.dailyHours;
-      holiday.total += input.dailyHours;
+      const creditedHours = input.holidayCredits?.get(date) ?? input.dailyHours;
+      holiday.hours[date] = creditedHours;
+      holiday.total += creditedHours;
       entries.set(holiday.id, holiday);
       continue;
     }

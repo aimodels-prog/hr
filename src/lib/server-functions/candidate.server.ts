@@ -53,6 +53,17 @@ import {
   updateAssessmentSelectionInDatabase,
 } from "../db/repositories/recruitment-screening.repository.server.ts";
 import { importCandidatesInDatabase } from "../db/repositories/candidate-import.repository.server.ts";
+import {
+  createShortlistFolder,
+  getShortlistFolderOverview,
+  listShortlistFolders,
+  markCandidateViewed,
+  setPoolCandidateFolderMembership,
+} from "../db/repositories/recruitment-folders.repository.server.ts";
+import {
+  addPoolCandidateToVacancy,
+  listVacanciesForPoolCandidate,
+} from "../db/repositories/recruitment-pool-actions.repository.server.ts";
 import { parseCandidateSpreadsheetInDatabase } from "../db/repositories/candidate-spreadsheet.repository.server.ts";
 import {
   listCandidatePoolMatchesInDatabase,
@@ -852,6 +863,96 @@ export const unselectCandidateForInterviewFn = createServerFn({ method: "POST" }
     return { ok: true };
   });
 
+export const getShortlistFoldersFn = createServerFn({ method: "POST" })
+  .validator((input) => RecruitmentActor.parse(input))
+  .handler(async ({ data }) => {
+    const { organisationId, actor } = await verifyRecruitmentActor(data);
+    return listShortlistFolders(organisationId, actor);
+  });
+
+export const setPoolCandidateFolderMembershipFn = createServerFn({ method: "POST" })
+  .validator((input) =>
+    z
+      .object({
+        actor: RecruitmentActor,
+        candidateId: z.string().uuid(),
+        folderId: z.string().uuid(),
+        action: z.enum(["save", "remove"]),
+      })
+      .strict()
+      .parse(input),
+  )
+  .handler(async ({ data }) => {
+    const { organisationId, actor } = await verifyRecruitmentActor(data.actor);
+    return setPoolCandidateFolderMembership(organisationId, data, actor);
+  });
+
+export const getVacanciesForPoolCandidateFn = createServerFn({ method: "POST" })
+  .validator((input) =>
+    z.object({ actor: RecruitmentActor, candidateId: z.string().uuid() }).strict().parse(input),
+  )
+  .handler(async ({ data }) => {
+    const { organisationId, actor } = await verifyRecruitmentActor(data.actor);
+    return listVacanciesForPoolCandidate(organisationId, data.candidateId, actor);
+  });
+
+export const addPoolCandidateToVacancyFn = createServerFn({ method: "POST" })
+  .validator((input) =>
+    z
+      .object({
+        actor: RecruitmentActor,
+        candidateId: z.string().uuid(),
+        vacancyId: z.string().uuid(),
+      })
+      .strict()
+      .parse(input),
+  )
+  .handler(async ({ data }) => {
+    const { organisationId, actor } = await verifyRecruitmentActor(data.actor);
+    return addPoolCandidateToVacancy(organisationId, data, actor);
+  });
+
+export const getShortlistFolderOverviewFn = createServerFn({ method: "POST" })
+  .validator((input) =>
+    z
+      .object({ actor: RecruitmentActor, folderId: z.string().uuid().optional() })
+      .strict()
+      .parse(input),
+  )
+  .handler(async ({ data }) => {
+    const { organisationId, actor } = await verifyRecruitmentActor(data.actor);
+    return getShortlistFolderOverview(organisationId, actor, data.folderId);
+  });
+
+export const createShortlistFolderFn = createServerFn({ method: "POST" })
+  .validator((input) =>
+    z
+      .object({ actor: RecruitmentActor, name: z.string().trim().min(1).max(80) })
+      .strict()
+      .parse(input),
+  )
+  .handler(async ({ data }) => {
+    const { organisationId, actor } = await verifyRecruitmentActor(data.actor);
+    return createShortlistFolder(organisationId, data.name, actor);
+  });
+
+export const markCandidateViewedFn = createServerFn({ method: "POST" })
+  .validator((input) =>
+    z
+      .object({
+        actor: RecruitmentActor,
+        candidateId: z.string().uuid(),
+        applicationId: z.string().uuid().optional(),
+      })
+      .strict()
+      .parse(input),
+  )
+  .handler(async ({ data }) => {
+    const { organisationId, actor } = await verifyRecruitmentActor(data.actor);
+    await markCandidateViewed(organisationId, data.candidateId, actor, data.applicationId);
+    return { ok: true };
+  });
+
 export const shortlistCandidateApplicationFn = createServerFn({ method: "POST" })
   .validator((input) =>
     z
@@ -859,6 +960,7 @@ export const shortlistCandidateApplicationFn = createServerFn({ method: "POST" }
         actor: RecruitmentActor,
         vacancyId: z.string().uuid(),
         candidateId: z.string().uuid(),
+        folderId: z.string().uuid().optional(),
       })
       .strict()
       .parse(input),
@@ -870,6 +972,7 @@ export const shortlistCandidateApplicationFn = createServerFn({ method: "POST" }
       data.vacancyId,
       data.candidateId,
       verified.actor,
+      data.folderId,
     );
     return { ok: true };
   });

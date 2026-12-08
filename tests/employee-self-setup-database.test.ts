@@ -14,6 +14,7 @@ import {
   rolloverLeaveBalancesInDatabase,
 } from "../src/lib/db/repositories/leave.repository.server.ts";
 import { clearDefaultOrganisationCacheForTests } from "../src/lib/db/utils.server.ts";
+import { createTravelRequestInDatabase } from "../src/lib/db/repositories/travel.repository.server.ts";
 
 const testDatabaseUrl = process.env["VIA_HR_TEST_DATABASE_URL"]?.trim();
 if (testDatabaseUrl) process.env["DATABASE_URL"] = testDatabaseUrl;
@@ -256,7 +257,7 @@ test(
         hrActor,
       );
       const [confirmedEmployment] = await sql`
-        SELECT staff_entry_type, line_manager_id, employment_confirmation_status,
+        SELECT staff_entry_type, line_manager_id, employment_confirmation_status, status,
                proposed_employment_details, proposed_line_manager_email, probation_end_date
         FROM employees WHERE id = ${employeeSession.employee.id}
       `;
@@ -268,6 +269,7 @@ test(
       assert.ok(managerRoles.some((row) => row.code === "Line Manager"));
       assert.ok(managerRoles.some((row) => row.code === "Employee"));
       assert.equal(confirmedEmployment?.employment_confirmation_status, "Confirmed");
+      assert.equal(confirmedEmployment?.status, "Onboarding", "New hires still finish their setup");
       const [confirmedTask] = await sql`
         SELECT status FROM onboarding_tasks WHERE id=${employmentTask!.id}
       `;
@@ -287,6 +289,63 @@ test(
         SELECT id FROM onboarding_tasks
         WHERE case_id = ${caseRow!.id} AND self_service_form_key = 'personal_details'
       `;
+      const existing = await createPortalSession(
+        {
+          email: `existing-${organisationId}@via-int.com`,
+          name: "Existing VIA Employee",
+          portalRole: "user",
+          mappedRole: "Employee",
+          expiresAt: Math.floor(Date.now() / 1000) + 120,
+        },
+        { lifetimeSeconds: 28_800 },
+      );
+      const [existingTask] = await sql<{ case_id: string; id: string }[]>`
+        SELECT t.case_id, t.id FROM onboarding_tasks t JOIN onboarding_cases c ON c.id=t.case_id
+        WHERE c.employee_id=${existing.employee.id} AND t.self_service_form_key='employment_details'
+      `;
+      await saveOnboardingSelfServiceInDatabase(
+        organisationId,
+        {
+          caseId: existingTask!.case_id,
+          taskId: existingTask!.id,
+          kind: "employment_details",
+          details: {
+            staffEntryType: "Existing Employee",
+            legalName: "Existing VIA Employee",
+            preferredName: "Existing VIA Employee",
+            startDate: "2023-01-02",
+            departmentId,
+            positionId,
+            locationId,
+            employmentTypeId,
+            lineManagerEmail: managerEmail,
+            visaRequired: false,
+          },
+        },
+        hrActor,
+      );
+      await decideEmploymentDetailsInDatabase(
+        organisationId,
+        {
+          employeeId: existing.employee.id,
+          decision: "Confirmed",
+          note: "Verified existing employment",
+        },
+        hrActor,
+      );
+      const [existingRecord] =
+        await sql`SELECT status, profile_setup_status, employment_confirmation_status, probation_end_date FROM employees WHERE id=${existing.employee.id}`;
+      assert.equal(existingRecord?.status, "Active");
+      assert.equal(existingRecord?.employment_confirmation_status, "Confirmed");
+      assert.equal(existingRecord?.profile_setup_status, "In Progress");
+      assert.equal(existingRecord?.probation_end_date, null);
+      const [openChecklist] =
+        await sql`SELECT status FROM onboarding_cases WHERE id=${existingTask!.case_id}`;
+      assert.equal(openChecklist?.status, "In Progress");
+      const [activationAudit] =
+        await sql`SELECT actor_user_id, after_summary FROM audit_events WHERE entity_id=${existing.employee.id} AND action='confirm' AND entity_type='employee-employment-details'`;
+      assert.equal(activationAudit?.actor_user_id, hrSession.user.id);
+      assert.equal(activationAudit?.after_summary.employeeStatus, "Active");
       await saveOnboardingSelfServiceInDatabase(
         organisationId,
         {
@@ -307,6 +366,52 @@ test(
         },
         actor,
       );
+      const [readyBeforePaperwork] = await sql`
+        SELECT status, profile_setup_status, line_manager_id FROM employees WHERE id=${employeeSession.employee.id}
+      `;
+      assert.equal(readyBeforePaperwork?.status, "Probation");
+      assert.equal(readyBeforePaperwork?.profile_setup_status, "In Progress");
+      assert.equal(readyBeforePaperwork?.line_manager_id, managerSession.employee.id);
+      const [readyAudit] =
+        await sql`SELECT actor_user_id, after_summary FROM audit_events WHERE entity_id=${personalTask!.id} AND action='submit'`;
+      assert.equal(readyAudit?.actor_user_id, employeeSession.user.id);
+      assert.equal(readyAudit?.after_summary.employeeStatus, "Probation");
+      // Completed before this policy existed: signing back in updates access without re-entering details.
+      await sql`UPDATE employees SET status='Onboarding' WHERE id=${employeeSession.employee.id}`;
+      const resumed = await createPortalSession(
+        {
+          email: employeeEmail,
+          name: "New VIA Employee",
+          portalRole: "user",
+          mappedRole: "Employee",
+          expiresAt: Math.floor(Date.now() / 1000) + 120,
+        },
+        { lifetimeSeconds: 28_800 },
+      );
+      assert.equal(resumed.employee.status, "Probation");
+      assert.equal(resumed.employee.profileSetupStatus, "In Progress");
+      const currencyId = randomUUID();
+      await sql`INSERT INTO currencies (id,organisation_id,name,code,created_by,updated_by)
+        VALUES (${currencyId},${organisationId},'UAE dirham','AED',${bootstrapId},${bootstrapId})`;
+      const travelId = await createTravelRequestInDatabase(
+        organisationId,
+        {
+          employeeId: employeeSession.employee.id,
+          purpose: "Attend a project meeting before the profile checklist is finished",
+          destination: "Abu Dhabi",
+          startDate: dateAfter(10),
+          endDate: dateAfter(10),
+          currencyId,
+          estTransport: 50,
+          estAccommodation: 0,
+          estPerDiem: 0,
+          estOther: 0,
+        },
+        actor,
+      );
+      const [travel] =
+        await sql`SELECT manager_approval_status FROM travel_requests WHERE id=${travelId}`;
+      assert.equal(travel?.manager_approval_status, "Pending");
       await sql`
         UPDATE onboarding_tasks
         SET status = 'Waived', waiver_reason = 'Test fixture supplies no identity documents',

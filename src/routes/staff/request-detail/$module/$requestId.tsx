@@ -5,10 +5,27 @@ import { toast } from "sonner";
 import { ArrowLeft, ArrowUpRight, Clock3, FileText, Paperclip } from "lucide-react";
 import { useCurrentUser } from "@/lib/auth";
 import { REQUEST_MODULES } from "@/lib/data/request-tracking";
-import { getTrackedRequestDetailFn } from "@/lib/server-functions/request-tracking.server";
+import {
+  cancelOwnPendingRequestFn,
+  getTrackedRequestDetailFn,
+} from "@/lib/server-functions/request-tracking.server";
+import { isStaffCancellationModule } from "@/lib/data/request-cancellation";
+import {
+  AlertDialog,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+  AlertDialogTrigger,
+} from "@/components/ui/alert-dialog";
 import { readLeaveAttachmentFn } from "@/lib/server-functions/leave.server";
+import { fileOwnPendingHrDocumentsFn } from "@/lib/server-functions/core-hr-lifecycle.server";
+import { useQueryClient } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import { DecisionSnapshot } from "@/components/requests/decision-snapshot";
+import { RequestDecisionActions } from "@/components/requests/request-decision-actions";
 
 export const Route = createFileRoute("/staff/request-detail/$module/$requestId")({
   component: RequestDetailPage,
@@ -25,6 +42,10 @@ function RequestDetailPage() {
   const { from } = Route.useSearch();
   const user = useCurrentUser();
   const [openingEvidence, setOpeningEvidence] = useState(false);
+  const [filingOwn, setFilingOwn] = useState(false);
+  const [confirmCancellation, setConfirmCancellation] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
+  const queryClient = useQueryClient();
   const validModule = REQUEST_MODULES.find((item) => item === module);
   const query = useQuery({
     queryKey: ["request-detail", module, requestId, user?.id, user?.activeRole],
@@ -59,7 +80,68 @@ function RequestDetailPage() {
       </p>
     );
 
-  const { request, canOpenOriginal } = query.data;
+  const { request, canOpenOriginal, decision, bookingDecisions, canFileOwnDocument } = query.data;
+  const cancellationLabel =
+    request.cancellationKind === "submission"
+      ? "Withdraw submission"
+      : request.cancellationKind === "change"
+        ? "Withdraw change request"
+        : "Cancel request";
+  const cancelOwn = async () => {
+    if (!request.cancellationVersion || !isStaffCancellationModule(request.module) || cancelling)
+      return;
+    setCancelling(true);
+    try {
+      await cancelOwnPendingRequestFn({
+        data: {
+          actor: { actorId: user.id, actorEmail: user.workspaceEmail, activeRole: user.activeRole },
+          module: request.module,
+          requestId,
+          version: request.cancellationVersion,
+        },
+      });
+      toast.success(
+        request.cancellationKind === "submission"
+          ? "Timesheet returned to Draft"
+          : request.cancellationKind === "change"
+            ? "Change request withdrawn"
+            : "Request cancelled",
+      );
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["request-detail"] }),
+        queryClient.invalidateQueries({ queryKey: ["request-tracker"] }),
+        queryClient.invalidateQueries({ queryKey: ["approval-inbox"] }),
+        queryClient.invalidateQueries({ queryKey: ["approval-bulk-options"] }),
+      ]);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "The request could not be cancelled.");
+      await query.refetch();
+    } finally {
+      setCancelling(false);
+      setConfirmCancellation(false);
+    }
+  };
+  const fileOwn = async () => {
+    if (filingOwn) return;
+    setFilingOwn(true);
+    try {
+      const count = await fileOwnPendingHrDocumentsFn({
+        data: {
+          actor: { actorId: user.id, actorEmail: user.workspaceEmail, activeRole: user.activeRole },
+          documentId: requestId,
+        },
+      });
+      if (count) toast.success("Document marked On file.");
+      await Promise.all([
+        query.refetch(),
+        queryClient.invalidateQueries({ queryKey: ["request-tracker"] }),
+      ]);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "The document could not be filed.");
+    } finally {
+      setFilingOwn(false);
+    }
+  };
   const returnView =
     from ??
     (request.employeeId === user.employeeId
@@ -67,7 +149,7 @@ function RequestDetailPage() {
       : user.activeRole === "HR" || user.activeRole === "Super Admin"
         ? "organisation"
         : "reviewed");
-  const details = Object.entries(request.details).filter(
+  const details = Object.entries({ ...request.details, ...decision?.reviewDetails }).filter(
     ([, value]) => typeof value === "string" && value.trim().length > 0,
   );
   const downloadLeaveEvidence = async () => {
@@ -116,7 +198,11 @@ function RequestDetailPage() {
             <p className="mt-1 text-sm text-muted-foreground">For {request.employeeName}</p>
           </div>
           <span className="rounded-full border bg-muted px-3 py-1 text-sm font-medium">
-            {request.status}
+            {canFileOwnDocument
+              ? "Ready to file"
+              : request.module === "Documents" && request.status === "Valid"
+                ? "Verified"
+                : request.status}
           </span>
         </div>
         <div className="mt-5 grid gap-3 border-t pt-4 text-sm sm:grid-cols-2">
@@ -134,7 +220,7 @@ function RequestDetailPage() {
               {request.createdByName}
             </p>
           )}
-          {request.waitingFor !== "No approval pending" && (
+          {!canFileOwnDocument && request.waitingFor !== "No approval pending" && (
             <p>
               <span className="text-muted-foreground">Next</span>
               <br />
@@ -146,14 +232,22 @@ function RequestDetailPage() {
               )}
             </p>
           )}
-          {request.approvedBy.length > 0 && (
+          {request.correctedByName ? (
             <p>
-              <span className="text-muted-foreground">
-                {request.group === "Approved" ? "Approved by" : "Approved earlier by"}
-              </span>
+              <span className="text-muted-foreground">Corrected by</span>
               <br />
-              {request.approvedBy.join(", ")}
+              {request.correctedByName}
             </p>
+          ) : (
+            request.approvedBy.length > 0 && (
+              <p>
+                <span className="text-muted-foreground">
+                  {request.group === "Approved" ? "Approved by" : "Approved earlier by"}
+                </span>
+                <br />
+                {request.approvedBy.join(", ")}
+              </p>
+            )
           )}
           {request.archivedAt && (
             <p>
@@ -163,6 +257,64 @@ function RequestDetailPage() {
             </p>
           )}
         </div>
+        {decision && (
+          <RequestDecisionActions
+            key={request.id}
+            request={request}
+            available={decision}
+            refreshing={query.isFetching}
+          />
+        )}
+        {request.cancellationVersion && (
+          <div className="mt-5 border-t pt-4">
+            <AlertDialog
+              open={confirmCancellation}
+              onOpenChange={(open) => !cancelling && setConfirmCancellation(open)}
+            >
+              <AlertDialogTrigger asChild>
+                <Button variant="outline" disabled={query.isFetching}>
+                  {cancellationLabel}
+                </Button>
+              </AlertDialogTrigger>
+              <AlertDialogContent>
+                <AlertDialogHeader>
+                  <AlertDialogTitle>{cancellationLabel}?</AlertDialogTitle>
+                  <AlertDialogDescription>
+                    {request.cancellationKind === "submission"
+                      ? "Your entries are kept. You can edit and submit your timesheet again."
+                      : request.cancellationKind === "change"
+                        ? "The original approval stays in place. Only the pending change is withdrawn."
+                        : "This stops any remaining approvals. The request stays in your history."}
+                  </AlertDialogDescription>
+                </AlertDialogHeader>
+                <AlertDialogFooter>
+                  <AlertDialogCancel disabled={cancelling}>Keep it</AlertDialogCancel>
+                  <Button
+                    variant="destructive"
+                    disabled={cancelling}
+                    onClick={() => void cancelOwn()}
+                  >
+                    {cancelling ? "Saving…" : cancellationLabel}
+                  </Button>
+                </AlertDialogFooter>
+              </AlertDialogContent>
+            </AlertDialog>
+          </div>
+        )}
+        {canFileOwnDocument && (
+          <div className="mt-5 flex flex-wrap items-center gap-3 border-t pt-4">
+            <Button
+              type="button"
+              disabled={filingOwn || query.isFetching}
+              onClick={() => void fileOwn()}
+            >
+              {filingOwn ? "Filing…" : "File this upload"}
+            </Button>
+            <p className="text-sm text-muted-foreground">
+              Files your own upload without marking it verified.
+            </p>
+          </div>
+        )}
       </header>
 
       <section
@@ -188,6 +340,32 @@ function RequestDetailPage() {
           <p className="mt-4 text-sm text-muted-foreground">
             No further details were saved for this record.
           </p>
+        )}
+        {bookingDecisions.length > 0 && (
+          <div className="mt-5 space-y-3">
+            <h3 className="font-semibold">Arrangements to review</h3>
+            {bookingDecisions.map(
+              (item) =>
+                item.travelBooking && (
+                  <section
+                    key={item.travelBooking.id}
+                    id={`booking-${item.travelBooking.id}`}
+                    className="scroll-mt-20 rounded-xl border p-4"
+                  >
+                    <h4 className="font-medium">{item.travelBooking.name}</h4>
+                    <p className="mt-1 text-sm">{item.travelBooking.details}</p>
+                    <p className="mt-1 text-sm text-muted-foreground">
+                      Estimated cost: {item.travelBooking.estimate} {item.travelBooking.currency}
+                    </p>
+                    <RequestDecisionActions
+                      request={request}
+                      available={item}
+                      refreshing={query.isFetching}
+                    />
+                  </section>
+                ),
+            )}
+          </div>
         )}
         {canOpenOriginal && (
           <Button asChild variant="outline" className="mt-5">

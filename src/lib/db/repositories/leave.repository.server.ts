@@ -11,6 +11,9 @@ import { leaveYearForDate } from "../../data/leave-year.ts";
 import { carryExpiryDateForYear, carryPosition } from "../../data/leave-carry.ts";
 import { leaveWorkingDates } from "../../data/leave-working-days.ts";
 import { allocateSpecialUnpaidDates } from "../../data/special-leave.ts";
+import { specialLeaveSupervisorRouting } from "../../data/special-leave-routing.ts";
+import { verifyDelegatedApproval } from "../../data/delegated-approval.ts";
+import { delegatedReviewer } from "./delegated-approval.repository.server.ts";
 import { validateSickPayTiers } from "../../data/sick-leave-payroll.ts";
 import { getLeaveEligibility, isOmaniNationality } from "../../data/leave-eligibility.ts";
 import { isSupervisorOptionalPosition } from "../../data/executive-reporting.ts";
@@ -48,6 +51,365 @@ import {
   independentReviewerForHrEmployee,
   reviewerForExistingOrNewHrRequest,
 } from "./independent-hr-review.repository.server.ts";
+
+type LeaveTx = Parameters<Parameters<ReturnType<typeof getDatabaseClient>["transaction"]>[0]>[0];
+type AnnualPolicy = Pick<
+  typeof leavePolicies.$inferSelect,
+  "id" | "carryForwardLimit" | "baseEntitlementDays"
+>;
+type LeaveYearSettings = Pick<
+  typeof appSettings.$inferSelect,
+  "leaveYearStart" | "timezone" | "additionalSettings"
+>;
+const pendingBudgetStatuses = [
+  "Pending Line Manager",
+  "Pending HR",
+  "Pending Super Admin",
+] as const;
+const amendmentBudgetStatuses = ["Amendment Pending Line Manager", "Amendment Pending HR"] as const;
+const approvedBudgetStatuses = ["Approved", "Taken", "Cancellation Pending"] as const;
+
+async function lockLeaveBudget(tx: LeaveTx, orgId: string, employeeId: string) {
+  await tx.execute(
+    sql`select pg_advisory_xact_lock(hashtextextended(${`leave-budget:${orgId}:${employeeId}`}, 0))`,
+  );
+}
+
+async function budgetRows(
+  tx: LeaveTx,
+  orgId: string,
+  employeeId: string,
+  policyId: string,
+  year: number,
+  yearStart: string,
+) {
+  return tx
+    .select({
+      id: leaveRequests.id,
+      status: leaveRequests.status,
+      startDate: leaveRequests.startDate,
+      workingDaysRequested: leaveRequests.workingDaysRequested,
+      policySnapshot: leaveRequests.policySnapshot,
+      pendingAmendment: leaveRequests.pendingAmendment,
+    })
+    .from(leaveRequests)
+    .where(
+      and(
+        eq(leaveRequests.organisationId, orgId),
+        eq(leaveRequests.employeeId, employeeId),
+        eq(leaveRequests.policyId, policyId),
+        isNull(leaveRequests.archivedAt),
+        sql`${leaveRequests.startDate} >= ${`${year}-${yearStart}`} AND ${leaveRequests.startDate} < ${`${year + 1}-${yearStart}`}`,
+        inArray(leaveRequests.status, [
+          ...pendingBudgetStatuses,
+          ...approvedBudgetStatuses,
+          ...amendmentBudgetStatuses,
+        ]),
+      ),
+    );
+}
+
+type BudgetRow = Awaited<ReturnType<typeof budgetRows>>[number];
+const budgetSnapshot = (row: BudgetRow) => row.policySnapshot as LeaveRequest["policySnapshot"];
+const sumBookedDays = (rows: BudgetRow[]) =>
+  rows.reduce((sum, row) => sum + Number(row.workingDaysRequested), 0);
+
+function advanceCarryReserved(rows: BudgetRow[], sourceYear: number) {
+  return rows.reduce((total, row) => {
+    const snapshot = budgetSnapshot(row);
+    if (snapshot.advanceCarryoverFromYear !== sourceYear || snapshot.specialRequest) return total;
+    const amendment = row.pendingAmendment as LeaveRequest["pendingAmendment"];
+    return (
+      total +
+      (snapshot.advanceCarryoverDays ??
+        Math.max(Number(row.workingDaysRequested), amendment?.proposedWorkingDays ?? 0))
+    );
+  }, 0);
+}
+
+function advanceEntitlementReserved(rows: BudgetRow[], year: number) {
+  return rows.reduce((total, row) => {
+    const snapshot = budgetSnapshot(row);
+    return snapshot.advanceEntitlementYear === year
+      ? total + Number(row.workingDaysRequested) - (snapshot.advanceCarryoverDays ?? 0)
+      : total;
+  }, 0);
+}
+
+async function yearlyEntitlement(
+  tx: LeaveTx,
+  orgId: string,
+  employeeId: string,
+  policy: AnnualPolicy,
+  startsOn: string,
+) {
+  const [override] = await tx
+    .select({ days: employeeLeaveEntitlementOverrides.days })
+    .from(employeeLeaveEntitlementOverrides)
+    .where(
+      and(
+        eq(employeeLeaveEntitlementOverrides.organisationId, orgId),
+        eq(employeeLeaveEntitlementOverrides.employeeId, employeeId),
+        eq(employeeLeaveEntitlementOverrides.policyId, policy.id),
+        sql`${employeeLeaveEntitlementOverrides.effectiveFrom} <= ${startsOn}`,
+        isNull(employeeLeaveEntitlementOverrides.archivedAt),
+      ),
+    )
+    .orderBy(desc(employeeLeaveEntitlementOverrides.effectiveFrom))
+    .limit(1);
+  return Number(override?.days ?? policy.baseEntitlementDays);
+}
+
+function ordinaryPendingDays(rows: BudgetRow[]) {
+  return rows.reduce((sum, row) => {
+    if (budgetSnapshot(row).specialRequest) return sum;
+    const amendment = row.pendingAmendment as LeaveRequest["pendingAmendment"];
+    if (amendment && amendmentBudgetStatuses.some((status) => status === row.status))
+      return sum + Math.max(0, amendment.proposedWorkingDays - Number(row.workingDaysRequested));
+    return (
+      sum +
+      (pendingBudgetStatuses.some((status) => status === row.status)
+        ? Number(row.workingDaysRequested)
+        : 0)
+    );
+  }, 0);
+}
+
+function pendingDrawingCurrentDays(
+  rows: BudgetRow[],
+  older: { remaining: number; expiryDate: string | null },
+) {
+  const pendingBeforeOldExpiry = ordinaryPendingDays(
+    rows.filter((row) => {
+      const amendment = row.pendingAmendment as LeaveRequest["pendingAmendment"];
+      return (
+        !older.expiryDate || (amendment?.proposedStartDate ?? row.startDate) <= older.expiryDate
+      );
+    }),
+  );
+  return ordinaryPendingDays(rows) - Math.min(older.remaining, pendingBeforeOldExpiry);
+}
+
+function approvedAdvanceRows(rows: BudgetRow[], year: number) {
+  return rows.filter(
+    (row) =>
+      (budgetSnapshot(row).advanceCarryoverFromYear === year - 1 ||
+        budgetSnapshot(row).advanceEntitlementYear === year) &&
+      [...approvedBudgetStatuses, ...amendmentBudgetStatuses].some(
+        (status) => status === row.status,
+      ),
+  );
+}
+
+async function budgetBalance(
+  tx: LeaveTx,
+  orgId: string,
+  employeeId: string,
+  policyId: string,
+  year: number,
+) {
+  const [balance] = await tx
+    .select({ days: leaveBalances.balanceDays })
+    .from(leaveBalances)
+    .where(
+      and(
+        eq(leaveBalances.organisationId, orgId),
+        eq(leaveBalances.employeeId, employeeId),
+        eq(leaveBalances.policyId, policyId),
+        eq(leaveBalances.leaveYear, year),
+        isNull(leaveBalances.archivedAt),
+      ),
+    )
+    .limit(1);
+  return balance;
+}
+
+function readCarrySettings(
+  settings: Pick<LeaveYearSettings, "leaveYearStart" | "additionalSettings">,
+) {
+  return {
+    leaveYearStart: settings.leaveYearStart,
+    annualCarryExpiryDates: (settings.additionalSettings["annualCarryExpiryDates"] ?? {}) as Record<
+      string,
+      string | null
+    >,
+    annualCarryExpiryMonthDay: (settings.additionalSettings["annualCarryExpiryMonthDay"] ??
+      null) as string | null,
+  };
+}
+
+async function advanceDaysReserved(
+  tx: LeaveTx,
+  orgId: string,
+  employeeId: string,
+  policyId: string,
+  sourceYear: number,
+  yearStart: string,
+) {
+  if (await budgetBalance(tx, orgId, employeeId, policyId, sourceYear + 1)) {
+    // A posted carry grant is no longer spendable from its source year, even though
+    // the original balance row remains available for historical reporting.
+    const [posted] = await tx
+      .select({ days: sql<string>`coalesce(sum(${leaveTransactions.days}), 0)` })
+      .from(leaveTransactions)
+      .where(
+        and(
+          eq(leaveTransactions.organisationId, orgId),
+          eq(leaveTransactions.employeeId, employeeId),
+          eq(leaveTransactions.policyId, policyId),
+          eq(leaveTransactions.date, `${sourceYear + 1}-${yearStart}`),
+          eq(leaveTransactions.transactionType, "Carry-Forward"),
+          isNull(leaveTransactions.archivedAt),
+        ),
+      );
+    return Math.max(0, Number(posted?.days ?? 0));
+  }
+  return advanceCarryReserved(
+    await budgetRows(tx, orgId, employeeId, policyId, sourceYear + 1, yearStart),
+    sourceYear,
+  );
+}
+
+async function projectedAdvanceCarry(
+  tx: LeaveTx,
+  orgId: string,
+  employeeId: string,
+  policy: AnnualPolicy,
+  sourceYear: number,
+  endDate: string,
+  settings: LeaveYearSettings,
+  excludeRequestId?: string,
+) {
+  const options = readCarrySettings(settings);
+  const expiry = carryExpiryDateForYear(options, sourceYear + 1);
+  if (expiry && endDate > expiry) return 0;
+  const [sourceBalance, oldCarry, sourceRows, nextRows] = await Promise.all([
+    budgetBalance(tx, orgId, employeeId, policy.id, sourceYear),
+    annualCarryState(tx, orgId, employeeId, policy.id, sourceYear, options),
+    budgetRows(tx, orgId, employeeId, policy.id, sourceYear, settings.leaveYearStart),
+    budgetRows(tx, orgId, employeeId, policy.id, sourceYear + 1, settings.leaveYearStart),
+  ]);
+  const otherBookings = nextRows.filter((row) => row.id !== excludeRequestId);
+  const pendingFromThisYear = pendingDrawingCurrentDays(sourceRows, oldCarry);
+  return Math.max(
+    0,
+    Math.min(
+      Number(policy.carryForwardLimit),
+      Number(sourceBalance?.days ?? 0) - oldCarry.remaining - pendingFromThisYear,
+    ) - advanceCarryReserved(otherBookings, sourceYear),
+  );
+}
+
+async function readLeaveBudgetSettings(tx: LeaveTx, orgId: string): Promise<LeaveYearSettings> {
+  const [settings] = await tx
+    .select({
+      leaveYearStart: appSettings.leaveYearStart,
+      timezone: appSettings.timezone,
+      additionalSettings: appSettings.additionalSettings,
+    })
+    .from(appSettings)
+    .where(eq(appSettings.organisationId, orgId))
+    .limit(1);
+  if (!settings) throw new Error("Organisation leave settings are unavailable.");
+  return settings;
+}
+
+async function annualFunding(
+  tx: LeaveTx,
+  orgId: string,
+  employeeId: string,
+  policy: AnnualPolicy,
+  startDate: string,
+  endDate: string,
+  settings: LeaveYearSettings,
+  excludeRequestId?: string,
+) {
+  const leaveYear = leaveYearForDate(startDate, settings.leaveYearStart);
+  const currentYear = leaveYearForDate(
+    siteVisitLocalNow(settings.timezone).date,
+    settings.leaveYearStart,
+  );
+  const balance = await budgetBalance(tx, orgId, employeeId, policy.id, leaveYear);
+  if (
+    !balance &&
+    (leaveYear === currentYear + 1 ||
+      (leaveYear === currentYear &&
+        (excludeRequestId ||
+          (await budgetBalance(tx, orgId, employeeId, policy.id, leaveYear - 1)))))
+  ) {
+    const [carry, entitlement, bookings] = await Promise.all([
+      projectedAdvanceCarry(
+        tx,
+        orgId,
+        employeeId,
+        policy,
+        leaveYear - 1,
+        endDate,
+        settings,
+        excludeRequestId,
+      ),
+      yearlyEntitlement(tx, orgId, employeeId, policy, `${leaveYear}-${settings.leaveYearStart}`),
+      budgetRows(tx, orgId, employeeId, policy.id, leaveYear, settings.leaveYearStart),
+    ]);
+    const annual = Math.max(
+      0,
+      entitlement -
+        advanceEntitlementReserved(
+          bookings.filter((row) => row.id !== excludeRequestId),
+          leaveYear,
+        ),
+    );
+    return { leaveYear, advance: { carry, annual }, available: carry + annual };
+  }
+  const [rows, expiredCarry, reserved] = await Promise.all([
+    budgetRows(tx, orgId, employeeId, policy.id, leaveYear, settings.leaveYearStart),
+    carryReserveForRequest(tx, orgId, employeeId, policy.id, leaveYear, startDate),
+    advanceDaysReserved(tx, orgId, employeeId, policy.id, leaveYear, settings.leaveYearStart),
+  ]);
+  return {
+    leaveYear,
+    advance: undefined,
+    available:
+      Number(balance?.days ?? 0) -
+      ordinaryPendingDays(rows.filter((row) => row.id !== excludeRequestId)) -
+      expiredCarry -
+      reserved,
+  };
+}
+
+export async function quoteAnnualFundingForOwnRequest(
+  orgId: string,
+  policyId: string,
+  startDate: string,
+  endDate: string,
+  actor: AuditActorContext,
+) {
+  const employeeId = actor.employeeId;
+  if (!employeeId) throw new Error("An employee profile is required to view leave balances.");
+  return getDatabaseClient().transaction(
+    async (tx) => {
+      const [policy] = await tx
+        .select()
+        .from(leavePolicies)
+        .where(
+          and(
+            eq(leavePolicies.organisationId, orgId),
+            eq(leavePolicies.id, policyId),
+            eq(leavePolicies.type, "Annual"),
+            eq(leavePolicies.scope, "Annual"),
+            eq(leavePolicies.consumesBalance, true),
+            eq(leavePolicies.isEnabled, true),
+            isNull(leavePolicies.archivedAt),
+          ),
+        )
+        .limit(1);
+      if (!policy) throw new Error("Annual leave policy not found.");
+      const settings = await readLeaveBudgetSettings(tx, orgId);
+      return annualFunding(tx, orgId, employeeId, policy, startDate, endDate, settings);
+    },
+    { isolationLevel: "repeatable read", accessMode: "read only" },
+  );
+}
 
 function payrollSafeLeaveSnapshot(
   snapshot: LeaveRequest["policySnapshot"],
@@ -786,6 +1148,7 @@ export async function createLeaveRequestInDatabase(
   const db = getDatabaseClient();
   const requestId = randomUUID();
   return db.transaction(async (tx) => {
+    await lockLeaveBudget(tx, organisationId, input.employeeId);
     const [employee] = await tx
       .select({
         id: employees.id,
@@ -899,6 +1262,7 @@ export async function createLeaveRequestInDatabase(
     const [settings] = await tx
       .select({
         workingDays: appSettings.workingDays,
+        leaveYearStart: appSettings.leaveYearStart,
         timezone: appSettings.timezone,
         additionalSettings: appSettings.additionalSettings,
       })
@@ -995,6 +1359,10 @@ export async function createLeaveRequestInDatabase(
     )
       throw new Error("These dates overlap another active leave request.");
     const specialRequested = Boolean(input.specialRequestReason?.trim());
+    let advanceFunding: Pick<
+      LeaveRequest["policySnapshot"],
+      "advanceEntitlementYear" | "advanceCarryoverFromYear" | "advanceCarryoverDays"
+    > = {};
     if (policy.consumesBalance && !specialRequested) {
       if (policy.scope === "Once Per Service") {
         const used = await tx
@@ -1027,6 +1395,40 @@ export async function createLeaveRequestInDatabase(
         const limit = Number(override?.days ?? policy.baseEntitlementDays);
         if (days > limit)
           throw new Error(`${policy.name} is limited to ${limit} day(s) per request.`);
+      } else if (policy.type === "Annual" && policy.scope === "Annual") {
+        if (
+          leaveYearForDate(input.startDate, settings.leaveYearStart) !==
+          leaveYearForDate(input.endDate, settings.leaveYearStart)
+        )
+          throw new Error("Submit separate leave requests for each entitlement year.");
+        const funding = await annualFunding(
+          tx,
+          organisationId,
+          input.employeeId,
+          policy,
+          input.startDate,
+          input.endDate,
+          settings,
+        );
+        const minimum =
+          funding.advance || !policy.allowNegativeBalance
+            ? 0
+            : -Number(policy.maxNegativeBalance ?? 0);
+        if (funding.available - days < minimum)
+          throw new Error(
+            funding.advance
+              ? `Only ${funding.available} day(s) are available to book for ${funding.leaveYear}.`
+              : "There is not enough leave balance for this request.",
+          );
+        if (funding.advance) {
+          const carry = Math.min(days, funding.advance.carry);
+          advanceFunding = {
+            advanceEntitlementYear: funding.leaveYear,
+            ...(carry > 0
+              ? { advanceCarryoverFromYear: funding.leaveYear - 1, advanceCarryoverDays: carry }
+              : {}),
+          };
+        }
       } else {
         const leaveYear = await organisationLeaveYear(organisationId, input.startDate, tx);
         if (leaveYear !== (await organisationLeaveYear(organisationId, input.endDate, tx)))
@@ -1156,7 +1558,7 @@ export async function createLeaveRequestInDatabase(
     const hrRecipients =
       !independentReviewer && (notice || specialRequested || executiveHrOnly)
         ? await tx
-            .selectDistinct({ id: users.id })
+            .selectDistinct({ id: users.id, employeeId: users.employeeId })
             .from(users)
             .innerJoin(userRoles, eq(userRoles.userId, users.id))
             .innerJoin(roles, eq(roles.id, userRoles.roleId))
@@ -1188,14 +1590,27 @@ export async function createLeaveRequestInDatabase(
             countryManagerEmployeeId: (independentReviewer ?? countryManager)!.employeeId,
           }
         : undefined;
+    const specialRouting = specialLeaveSupervisorRouting({
+      supervisorId: employee.lineManagerId,
+      countryManagerId: countryManager?.employeeId,
+      hrReviewerIds: hrRecipients.map((item) => item.employeeId),
+    });
     const specialRequest = specialRequested
       ? {
           reason: validateLeaveNoticeException(input.specialRequestReason),
           countryManagerEmployeeId: (independentReviewer ?? countryManager)!.employeeId,
+          ...(!independentReviewer && specialRouting.excludedHrReviewerEmployeeId
+            ? { excludedHrReviewerEmployeeId: specialRouting.excludedHrReviewerEmployeeId }
+            : {}),
         }
       : undefined;
+    // HR still makes the final payroll/balance decision, but a supervisor who belongs
+    // to that same HR pool (or is the Country Manager) must not have a second turn.
+    const skipSpecialSupervisor = Boolean(
+      specialRequest && !independentReviewer && specialRouting.skipSupervisor,
+    );
     const status =
-      independentReviewer || noticeException || executiveHrOnly
+      independentReviewer || noticeException || executiveHrOnly || skipSpecialSupervisor
         ? "Pending HR"
         : "Pending Line Manager";
     await tx.insert(leaveRequests).values({
@@ -1215,7 +1630,7 @@ export async function createLeaveRequestInDatabase(
         ? [{ role: "HR", status: "Pending" }]
         : specialRequest
           ? [
-              { role: "Line Manager", status: "Pending" },
+              ...(skipSpecialSupervisor ? [] : [{ role: "Line Manager", status: "Pending" }]),
               { role: "Country Manager", status: "Pending" },
               { role: "HR", status: "Pending" },
             ]
@@ -1233,6 +1648,7 @@ export async function createLeaveRequestInDatabase(
                 ],
       policySnapshot: {
         workingDates,
+        ...advanceFunding,
         payTiers: validateSickPayTiers(policy.payTiers),
         ...(noticeException ? { noticeException } : {}),
         ...(specialRequest ? { specialRequest } : {}),
@@ -1280,6 +1696,7 @@ export async function createLeaveRequestInDatabase(
       afterSummary: {
         status,
         days,
+        ...advanceFunding,
         ...(noticeException ? { noticeException } : {}),
         ...(specialRequest ? { specialRequest } : {}),
         ...(backdatePermission ? { backdatePermissionId: backdatePermission.id } : {}),
@@ -1303,6 +1720,29 @@ export async function createLeaveRequestInDatabase(
           priority: "High",
           status: "Unread",
           deduplicationKey: `leave-independent-${requestId}-${independentReviewer.userId}`,
+          link: {
+            entityType: "leave-request",
+            entityId: requestId,
+            path: "/staff/leave-approvals",
+          },
+          createdBy: actor.userId,
+          updatedBy: actor.userId,
+        } as typeof notifications.$inferInsert)
+        .onConflictDoNothing();
+      return requestId;
+    }
+    if (skipSpecialSupervisor && countryManager) {
+      await tx
+        .insert(notifications)
+        .values({
+          organisationId,
+          recipientUserId: countryManager.userId,
+          type: "leave_approval",
+          title: "Special leave awaiting your review",
+          message: `${employee.preferredName || employee.legalName} requested ${days} day(s) of ${policy.name}: ${input.startDate} to ${input.endDate}.`,
+          priority: "High",
+          status: "Unread",
+          deduplicationKey: `leave-special-country-${requestId}-${countryManager.userId}`,
           link: {
             entityType: "leave-request",
             entityId: requestId,
@@ -1452,6 +1892,9 @@ export async function approveLeaveRequestInDatabase(
     allocations: Array<{ policyId: string; leaveYear: number; days: number }>;
     remainingPay: "Paid" | "Unpaid";
   },
+  onBehalf?: { recordVersion: number },
+  basicVersion?: number,
+  reviewVersion?: number,
 ): Promise<void> {
   if (!actor.userId) throw new Error("A verified user is required for leave decisions.");
   const actorUserId = actor.userId;
@@ -1463,7 +1906,10 @@ export async function approveLeaveRequestInDatabase(
       .where(and(eq(leaveRequests.organisationId, organisationId), eq(leaveRequests.id, requestId)))
       .for("update")
       .limit(1);
-    if (!request) throw new Error("Leave request not found.");
+    if (!request || request.archivedAt) throw new Error("Leave request not found.");
+    if (reviewVersion !== undefined && request.recordVersion !== reviewVersion)
+      throw new Error("This leave request changed. Refresh it before recording the decision.");
+    await lockLeaveBudget(tx, organisationId, request.employeeId);
     const [employee] = await tx
       .select({
         lineManagerId: employees.lineManagerId,
@@ -1490,8 +1936,22 @@ export async function approveLeaveRequestInDatabase(
       .limit(1);
     if (!employee || !policy) throw new Error("The employee or leave policy is unavailable.");
     const role = actor.activeRole;
-    if (role === "Super Admin")
-      throw new Error("Switch to your assigned HR or Line Manager role to decide leave.");
+    const delegated = verifyDelegatedApproval({
+      role,
+      override: onBehalf,
+      comment: reason,
+      recordVersion: request.recordVersion,
+      pending: [
+        "Pending Line Manager",
+        "Pending HR",
+        "Cancellation Pending",
+        "Amendment Pending Line Manager",
+        "Amendment Pending HR",
+      ].includes(request.status),
+      self: actor.employeeId === request.employeeId || request.createdBy === actorUserId,
+    });
+    if (role === "Super Admin" && !delegated)
+      throw new Error("Use the on-behalf decision and enter a comment.");
     const amendment =
       request.status === "Amendment Pending Line Manager" ||
       request.status === "Amendment Pending HR";
@@ -1499,6 +1959,19 @@ export async function approveLeaveRequestInDatabase(
     const snapshot = request.policySnapshot as LeaveRequest["policySnapshot"];
     const noticeException = snapshot.noticeException;
     const specialRequest = snapshot.specialRequest;
+    if (
+      basicVersion !== undefined &&
+      (request.recordVersion !== basicVersion ||
+        specialRequest ||
+        noticeException ||
+        request.pendingAmendment ||
+        request.attachmentFileId ||
+        policy.type !== "Annual" ||
+        policy.archivedAt ||
+        policy.requiresAttachment ||
+        !["Pending Line Manager", "Pending HR"].includes(request.status))
+    )
+      throw new Error("This request needs a fresh review in Leave Approvals.");
     const specialCountryStage =
       request.status === "Pending HR" &&
       Boolean(specialRequest) &&
@@ -1540,11 +2013,15 @@ export async function approveLeaveRequestInDatabase(
     // Identity, not the currently selected UI role, determines this stage.
     const isManager = Boolean(actor.employeeId) && actor.employeeId === employee?.lineManagerId;
     const specialRole = specialStage
-      ? actor.employeeId === noticeException?.countryManagerEmployeeId
-        ? "Country Manager"
-        : role === "HR"
-          ? "HR"
-          : null
+      ? delegated
+        ? ((request.chainApprovals as LeaveRequest["chainApprovals"]).find(
+            (step) => step.status === "Pending" && ["Country Manager", "HR"].includes(step.role),
+          )?.role ?? null)
+        : actor.employeeId === noticeException?.countryManagerEmployeeId
+          ? "Country Manager"
+          : role === "HR"
+            ? "HR"
+            : null
       : null;
     const pendingSpecialStep = specialRole
       ? (request.chainApprovals as LeaveRequest["chainApprovals"]).find(
@@ -1552,23 +2029,33 @@ export async function approveLeaveRequestInDatabase(
         )
       : undefined;
     if (
-      (specialCountryStage && actor.employeeId !== specialRequest?.countryManagerEmployeeId) ||
-      (specialHrStage && (assignedReviewer ? !independentReview : role !== "HR")) ||
-      (Boolean(specialRequest) &&
-        request.status === "Pending HR" &&
-        !specialCountryStage &&
-        !specialHrStage) ||
-      (specialStage && !pendingSpecialStep) ||
-      (!specialStage && managerStage && !isManager) ||
-      (!specialStage &&
-        !specialCountryStage &&
-        !specialHrStage &&
-        hrStage &&
-        (assignedReviewer ? !independentReview : role !== "HR")) ||
-      (!specialStage && !managerStage && !hrStage)
+      !delegated &&
+      ((specialCountryStage && actor.employeeId !== specialRequest?.countryManagerEmployeeId) ||
+        (specialHrStage &&
+          (assignedReviewer
+            ? !independentReview
+            : role !== "HR" ||
+              Boolean(
+                specialRequest?.excludedHrReviewerEmployeeId &&
+                actor.employeeId === specialRequest.excludedHrReviewerEmployeeId,
+              ))) ||
+        (Boolean(specialRequest) &&
+          request.status === "Pending HR" &&
+          !specialCountryStage &&
+          !specialHrStage) ||
+        (specialStage && !pendingSpecialStep) ||
+        (!specialStage && managerStage && !isManager) ||
+        (!specialStage &&
+          !specialCountryStage &&
+          !specialHrStage &&
+          hrStage &&
+          (assignedReviewer ? !independentReview : role !== "HR")) ||
+        (!specialStage && !managerStage && !hrStage))
     )
       throw new Error("You are not the assigned approver for this leave request.");
-    if (actor.employeeId === request.employeeId)
+    if (delegated && !managerStage && !hrStage)
+      throw new Error("This leave request is not waiting for an approval decision.");
+    if (actor.employeeId === request.employeeId || request.createdBy === actorUserId)
       throw new Error("You cannot make a decision on your own leave request.");
     if (
       decision === "approve" &&
@@ -1594,9 +2081,29 @@ export async function approveLeaveRequestInDatabase(
           : specialStage
             ? step.role === specialRole && step.status === "Pending"
             : managerStage
-              ? step.role === "Line Manager"
-              : step.role === "HR",
+              ? step.role === "Line Manager" && step.status === "Pending"
+              : step.role === "HR" && step.status === "Pending",
     );
+    if (basicVersion !== undefined && !currentStep)
+      throw new Error("This request needs a fresh review in Leave Approvals.");
+    let delegation: { role: string; employeeId?: string; name?: string } | undefined;
+    if (delegated) {
+      if (!currentStep && !cancellation) throw new Error("No current approval stage was found.");
+      const stageRole = currentStep?.role ?? "HR";
+      const represented =
+        stageRole === "Line Manager"
+          ? employee.lineManagerId
+          : stageRole === "Country Manager"
+            ? (specialRequest ?? noticeException)?.countryManagerEmployeeId
+            : assignedReviewer?.employeeId;
+      delegation = await delegatedReviewer(
+        tx,
+        organisationId,
+        stageRole,
+        represented,
+        stageRole !== "HR",
+      );
+    }
     const [decisionMaker] = await tx
       .select({
         legalName: employees.legalName,
@@ -1619,6 +2126,7 @@ export async function approveLeaveRequestInDatabase(
       currentStep.status = decision === "approve" ? "Approved" : "Declined";
       currentStep.approvedBy = actorUserId;
       currentStep.date = new Date().toISOString();
+      if (delegation) currentStep.onBehalfOf = delegation;
     }
     // When HR is the named supervisor, one HR decision completes an ordinary request.
     // Never silently skip the Country Manager or other special-approval stages.
@@ -1690,7 +2198,10 @@ export async function approveLeaveRequestInDatabase(
     } else {
       nextStatus = cancellation ? "Cancellation Approved" : "Approved";
       if (specialRequest && !cancellation && !amendment) {
-        if ((!specialHrStage && !independentReview) || !specialAllocation)
+        if (
+          (!specialHrStage && !independentReview && !(delegated && assignedReviewer)) ||
+          !specialAllocation
+        )
           throw new Error(
             "HR must choose the balance deductions and pay treatment before final approval.",
           );
@@ -1764,6 +2275,17 @@ export async function approveLeaveRequestInDatabase(
                   request.startDate,
                 )
               : 0;
+          const advanceReserve =
+            sourcePolicy.type === "Annual" && sourcePolicy.scope === "Annual"
+              ? await advanceDaysReserved(
+                  tx,
+                  organisationId,
+                  request.employeeId,
+                  sourcePolicy.id,
+                  allocation.leaveYear,
+                  (await readLeaveBudgetSettings(tx, organisationId)).leaveYearStart,
+                )
+              : 0;
           const updated = await tx
             .update(leaveBalances)
             .set({
@@ -1779,7 +2301,7 @@ export async function approveLeaveRequestInDatabase(
                 eq(leaveBalances.policyId, allocation.policyId),
                 eq(leaveBalances.leaveYear, allocation.leaveYear),
                 isNull(leaveBalances.archivedAt),
-                sql`${leaveBalances.balanceDays} - ${allocation.days} - ${carryReserve} >= 0`,
+                sql`${leaveBalances.balanceDays} - ${allocation.days} - ${carryReserve + advanceReserve} >= 0`,
               ),
             )
             .returning({ id: leaveBalances.id });
@@ -1891,49 +2413,104 @@ export async function approveLeaveRequestInDatabase(
         : amendment && pendingAmendment
           ? Number(request.workingDaysRequested) - pendingAmendment.proposedWorkingDays
           : -Number(request.workingDaysRequested);
+      let deferAdvanceLedger = false;
       if (
         !specialRequest &&
         policy.consumesBalance &&
-        (policy.scope === "Annual" || policy.scope === "Ledger") &&
-        balanceChange !== 0
+        (policy.scope === "Annual" || policy.scope === "Ledger")
       ) {
-        const minimum = policy.allowNegativeBalance ? -Number(policy.maxNegativeBalance ?? 0) : 0;
         const leaveYear = await organisationLeaveYear(organisationId, request.startDate, tx);
-        const carryReserve =
-          policy.type === "Annual" && balanceChange < 0
-            ? await carryReserveForRequest(
-                tx,
-                organisationId,
-                request.employeeId,
-                request.policyId,
-                leaveYear,
-                pendingAmendment?.proposedStartDate ?? request.startDate,
-              )
-            : 0;
-        const updated = await tx
-          .update(leaveBalances)
-          .set({
-            balanceDays: sql`${leaveBalances.balanceDays} + ${balanceChange}`,
-            updatedAt: new Date(),
-            updatedBy: actor.userId,
-            recordVersion: sql`${leaveBalances.recordVersion} + 1`,
-          })
-          .where(
-            and(
-              eq(leaveBalances.organisationId, organisationId),
-              eq(leaveBalances.employeeId, request.employeeId),
-              eq(leaveBalances.policyId, request.policyId),
-              eq(
-                leaveBalances.leaveYear,
-                await organisationLeaveYear(organisationId, request.startDate, tx),
+        const isAnnual = policy.type === "Annual" && policy.scope === "Annual";
+        const annualSettings = isAnnual
+          ? await readLeaveBudgetSettings(tx, organisationId)
+          : undefined;
+        const sourceYear = snapshot.advanceCarryoverFromYear;
+        if (
+          annualSettings &&
+          (sourceYear === leaveYear - 1 || snapshot.advanceEntitlementYear === leaveYear) &&
+          !(await budgetBalance(
+            tx,
+            organisationId,
+            request.employeeId,
+            request.policyId,
+            leaveYear,
+          ))
+        ) {
+          if (!cancellation) {
+            const funding = await annualFunding(
+              tx,
+              organisationId,
+              request.employeeId,
+              policy,
+              pendingAmendment?.proposedStartDate ?? request.startDate,
+              pendingAmendment?.proposedEndDate ?? request.endDate,
+              annualSettings,
+              request.id,
+            );
+            const booked =
+              pendingAmendment?.proposedWorkingDays ?? Number(request.workingDaysRequested);
+            const carry = snapshot.advanceCarryoverDays ?? (sourceYear ? booked : 0);
+            if (
+              !funding.advance ||
+              carry > funding.advance.carry ||
+              booked - carry > funding.advance.annual
+            )
+              throw new Error(
+                `The reserved annual leave funding for ${leaveYear} is no longer available. Review the allowance or carry-forward before approving.`,
+              );
+          }
+          // Approval is final; only its balance posting waits for rollover.
+          deferAdvanceLedger = true;
+        } else if (balanceChange !== 0) {
+          const advanceReserve =
+            annualSettings && balanceChange < 0
+              ? await advanceDaysReserved(
+                  tx,
+                  organisationId,
+                  request.employeeId,
+                  policy.id,
+                  leaveYear,
+                  annualSettings.leaveYearStart,
+                )
+              : 0;
+          const minimum =
+            policy.allowNegativeBalance && !advanceReserve
+              ? -Number(policy.maxNegativeBalance ?? 0)
+              : 0;
+          const carryReserve =
+            policy.type === "Annual" && balanceChange < 0
+              ? await carryReserveForRequest(
+                  tx,
+                  organisationId,
+                  request.employeeId,
+                  request.policyId,
+                  leaveYear,
+                  pendingAmendment?.proposedStartDate ?? request.startDate,
+                )
+              : 0;
+          const updated = await tx
+            .update(leaveBalances)
+            .set({
+              balanceDays: sql`${leaveBalances.balanceDays} + ${balanceChange}`,
+              updatedAt: new Date(),
+              updatedBy: actor.userId,
+              recordVersion: sql`${leaveBalances.recordVersion} + 1`,
+            })
+            .where(
+              and(
+                eq(leaveBalances.organisationId, organisationId),
+                eq(leaveBalances.employeeId, request.employeeId),
+                eq(leaveBalances.policyId, request.policyId),
+                eq(leaveBalances.leaveYear, leaveYear),
+                isNull(leaveBalances.archivedAt),
+                sql`${leaveBalances.balanceDays} + ${balanceChange} - ${carryReserve + advanceReserve} >= ${minimum}`,
               ),
-              sql`${leaveBalances.balanceDays} + ${balanceChange} - ${carryReserve} >= ${minimum}`,
-            ),
-          )
-          .returning({ id: leaveBalances.id });
-        if (!updated.length) throw new Error("There is not enough leave balance available.");
+            )
+            .returning({ id: leaveBalances.id });
+          if (!updated.length) throw new Error("There is not enough leave balance available.");
+        }
       }
-      if (!specialRequest && policy.consumesBalance && balanceChange !== 0) {
+      if (!specialRequest && !deferAdvanceLedger && policy.consumesBalance && balanceChange !== 0) {
         await tx.insert(leaveTransactions).values({
           id: randomUUID(),
           organisationId,
@@ -2067,6 +2644,9 @@ export async function approveLeaveRequestInDatabase(
               eq(users.organisationId, organisationId),
               eq(users.status, "Active"),
               eq(roles.code, "HR"),
+              specialRequest?.excludedHrReviewerEmployeeId
+                ? sql`${users.employeeId} IS DISTINCT FROM ${specialRequest.excludedHrReviewerEmployeeId}::uuid`
+                : undefined,
             ),
           )
       ).map((item) => ({ id: item.id, path: "/staff/leave-approvals" }));
@@ -2204,6 +2784,7 @@ export async function approveLeaveRequestInDatabase(
       afterSummary: {
         decision,
         status: nextStatus,
+        ...(delegation ? { onBehalfOf: delegation } : {}),
         ...(specialRequest && nextStatus === "Approved" && specialAllocation
           ? { specialAllocation }
           : {}),
@@ -2281,7 +2862,7 @@ export async function updateLeavePolicyInDatabase(
           isNull(leavePolicies.archivedAt),
         ),
       )
-      .for("update")
+      .for("no key update")
       .limit(1);
     if (!current) throw new Error("Leave policy not found.");
     if (current.recordVersion !== updates.recordVersion)
@@ -2289,6 +2870,118 @@ export async function updateLeavePolicyInDatabase(
     if (current.isStatutory && !updates.isEnabled)
       throw new Error(`${current.name} is a statutory policy and cannot be turned off.`);
     const delta = updates.baseEntitlementDays - Number(current.baseEntitlementDays);
+    if (
+      current.type === "Annual" &&
+      current.scope === "Annual" &&
+      (delta < 0 ||
+        updates.carryForwardLimit < Number(current.carryForwardLimit) ||
+        !updates.isEnabled ||
+        !updates.consumesBalance)
+    ) {
+      const settings = await readLeaveBudgetSettings(tx, organisationId);
+      const year = leaveYearForDate(
+        siteVisitLocalNow(settings.timezone).date,
+        settings.leaveYearStart,
+      );
+      const nextYear = year + 1;
+      const advanceEmployees = await tx
+        .selectDistinct({ employeeId: leaveRequests.employeeId })
+        .from(leaveRequests)
+        .where(
+          and(
+            eq(leaveRequests.organisationId, organisationId),
+            eq(leaveRequests.policyId, policyId),
+            isNull(leaveRequests.archivedAt),
+            sql`${leaveRequests.policySnapshot}->>'advanceEntitlementYear' = ${String(nextYear)}`,
+            inArray(leaveRequests.status, [
+              ...pendingBudgetStatuses,
+              ...approvedBudgetStatuses,
+              ...amendmentBudgetStatuses,
+            ]),
+          ),
+        );
+      const balances = await tx
+        .select({ employeeId: leaveBalances.employeeId })
+        .from(leaveBalances)
+        .where(
+          and(
+            eq(leaveBalances.organisationId, organisationId),
+            eq(leaveBalances.policyId, policyId),
+            eq(leaveBalances.leaveYear, year),
+            isNull(leaveBalances.archivedAt),
+          ),
+        )
+        .orderBy(asc(leaveBalances.employeeId));
+      const affectedEmployeeIds = [
+        ...new Set([...balances, ...advanceEmployees].map((row) => row.employeeId)),
+      ].sort();
+      for (const employeeId of affectedEmployeeIds) {
+        await lockLeaveBudget(tx, organisationId, employeeId);
+        const nextPosted = await budgetBalance(tx, organisationId, employeeId, policyId, nextYear);
+        if (!nextPosted && advanceEmployees.some((row) => row.employeeId === employeeId)) {
+          const bookings = await budgetRows(
+            tx,
+            organisationId,
+            employeeId,
+            policyId,
+            nextYear,
+            settings.leaveYearStart,
+          );
+          const reservedAnnual = advanceEntitlementReserved(bookings, nextYear);
+          const nextEntitlement = await yearlyEntitlement(
+            tx,
+            organisationId,
+            employeeId,
+            { ...current, baseEntitlementDays: String(updates.baseEntitlementDays) },
+            `${nextYear}-${settings.leaveYearStart}`,
+          );
+          if (
+            reservedAnnual > 0 &&
+            (!updates.isEnabled || !updates.consumesBalance || nextEntitlement < reservedAnnual)
+          )
+            throw new Error(
+              "This policy change would remove annual leave already reserved for next year.",
+            );
+        }
+        const reserved = await advanceDaysReserved(
+          tx,
+          organisationId,
+          employeeId,
+          policyId,
+          year,
+          settings.leaveYearStart,
+        );
+        if (!reserved) continue;
+        if (
+          !nextPosted &&
+          (!updates.isEnabled || !updates.consumesBalance || updates.carryForwardLimit < reserved)
+        )
+          throw new Error(
+            "This policy change would remove carryover already reserved for next-year leave.",
+          );
+        if (delta < 0) {
+          const currentBalance = await budgetBalance(
+            tx,
+            organisationId,
+            employeeId,
+            policyId,
+            year,
+          );
+          const older = await annualCarryState(
+            tx,
+            organisationId,
+            employeeId,
+            policyId,
+            year,
+            readCarrySettings(settings),
+          );
+          if (Number(currentBalance?.days ?? 0) + delta - older.remaining < reserved)
+            throw new Error(
+              "This entitlement change would reduce leave already reserved for next year.",
+            );
+        }
+      }
+    }
     await tx
       .update(leavePolicies)
       .set({
@@ -2413,6 +3106,7 @@ export async function setEmployeeLeaveBalanceInDatabase(
       .where(and(eq(employees.organisationId, organisationId), eq(employees.id, input.employeeId)))
       .limit(1);
     if (!policy || !employee) throw new Error("The employee or leave policy is unavailable.");
+    await lockLeaveBudget(tx, organisationId, input.employeeId);
     if (policy.scope === "Per Event" || policy.scope === "Once Per Service") {
       if (input.newValue < 0) throw new Error("An individual leave allowance cannot be negative.");
       await tx.insert(employeeLeaveEntitlementOverrides).values({
@@ -2447,6 +3141,31 @@ export async function setEmployeeLeaveBalanceInDatabase(
       const minimum = policy.allowNegativeBalance ? -Number(policy.maxNegativeBalance ?? 0) : 0;
       if (input.newValue < minimum)
         throw new Error(`The balance cannot be lower than ${minimum} days.`);
+      if (policy.type === "Annual" && policy.scope === "Annual" && delta < 0) {
+        const settings = await readLeaveBudgetSettings(tx, organisationId);
+        const reserved = await advanceDaysReserved(
+          tx,
+          organisationId,
+          input.employeeId,
+          policy.id,
+          year,
+          settings.leaveYearStart,
+        );
+        if (reserved > 0) {
+          const carry = await annualCarryState(
+            tx,
+            organisationId,
+            input.employeeId,
+            policy.id,
+            year,
+            readCarrySettings(settings),
+          );
+          if (input.newValue - carry.remaining < reserved)
+            throw new Error(
+              "Some of this balance is reserved for approved or pending next-year leave.",
+            );
+        }
+      }
       await tx
         .update(leaveBalances)
         .set({
@@ -2493,7 +3212,7 @@ export async function requestLeaveChangeInDatabase(
   organisationId: string,
   requestId: string,
   action:
-    | { kind: "withdraw" }
+    | { kind: "withdraw"; expectedVersion?: number }
     | { kind: "cancel"; reason: string }
     | { kind: "amend"; startDate: string; endDate: string; reason: string },
   actor: AuditActorContext,
@@ -2512,10 +3231,11 @@ export async function requestLeaveChangeInDatabase(
           isNull(leaveRequests.archivedAt),
         ),
       )
-      .for("update")
+      .for("update", { of: leaveRequests })
       .limit(1);
     if (!row || row.request.employeeId !== actor.employeeId)
       throw new Error("You can only change your own leave request.");
+    await lockLeaveBudget(tx, organisationId, row.request.employeeId);
     const independentReviewer =
       action.kind === "withdraw"
         ? null
@@ -2529,10 +3249,23 @@ export async function requestLeaveChangeInDatabase(
     let status: (typeof leaveRequests.$inferSelect)["status"];
     let values: Partial<typeof leaveRequests.$inferInsert>;
     if (action.kind === "withdraw") {
-      if (!["Pending Line Manager", "Pending HR"].includes(row.request.status))
-        throw new Error("Only a pending leave request can be withdrawn.");
-      status = "Cancelled";
-      values = { status, cancellationReason: "Withdrawn by employee before approval" };
+      if (
+        action.expectedVersion !== undefined &&
+        row.request.recordVersion !== action.expectedVersion
+      )
+        throw new Error("This request has changed. Refresh and try again.");
+      if (
+        row.request.status === "Cancellation Pending" ||
+        amendmentBudgetStatuses.some((stage) => stage === row.request.status)
+      ) {
+        status = "Approved";
+        values = { status, cancellationReason: null, pendingAmendment: null };
+      } else {
+        if (!pendingBudgetStatuses.some((stage) => stage === row.request.status))
+          throw new Error("Only a pending leave request can be cancelled.");
+        status = "Cancelled";
+        values = { status, cancellationReason: "Cancelled by employee before final approval" };
+      }
     } else if (action.kind === "cancel") {
       if (row.request.status !== "Approved")
         throw new Error("Only approved future leave can be cancelled.");
@@ -2594,6 +3327,58 @@ export async function requestLeaveChangeInDatabase(
       );
       const proposedDays = proposedWorkingDates.length * (row.request.isHalfDay ? 0.5 : 1);
       if (proposedDays <= 0) throw new Error("The proposed dates contain no working days.");
+      const snapshot = row.request.policySnapshot as LeaveRequest["policySnapshot"];
+      const sourceYear = snapshot.advanceCarryoverFromYear;
+      if (
+        snapshot.advanceEntitlementYear === originalYear &&
+        !(await budgetBalance(
+          tx,
+          organisationId,
+          row.request.employeeId,
+          row.request.policyId,
+          originalYear,
+        ))
+      )
+        throw new Error(
+          "For leave booked before its allowance opens, cancel the approved dates and submit a new request to change them.",
+        );
+      if (
+        sourceYear === originalYear - 1 &&
+        !(await budgetBalance(
+          tx,
+          organisationId,
+          row.request.employeeId,
+          row.request.policyId,
+          originalYear,
+        ))
+      ) {
+        const [policy] = await tx
+          .select()
+          .from(leavePolicies)
+          .where(
+            and(
+              eq(leavePolicies.organisationId, organisationId),
+              eq(leavePolicies.id, row.request.policyId),
+              isNull(leavePolicies.archivedAt),
+            ),
+          )
+          .limit(1);
+        if (!policy) throw new Error("Annual leave policy not found.");
+        const available = await projectedAdvanceCarry(
+          tx,
+          organisationId,
+          row.request.employeeId,
+          policy,
+          sourceYear,
+          action.endDate,
+          await readLeaveBudgetSettings(tx, organisationId),
+          requestId,
+        );
+        if (proposedDays > available)
+          throw new Error(
+            `Only ${available} eligible carryover day(s) are available for the new dates.`,
+          );
+      }
       const overlap = await tx
         .select({
           id: leaveRequests.id,
@@ -2880,6 +3665,8 @@ export async function rolloverLeaveBalancesInDatabase(
   const isOwnSetup = Boolean(employeeScopeId && actor.employeeId === employeeScopeId);
   if (!isAdministrator && !isOwnSetup)
     throw new Error("Only HR or a Super Admin can run leave rollover.");
+  const actorUserId = actor.userId;
+  if (!actorUserId) throw new Error("A verified user is required for leave rollover.");
   const db = getDatabaseClient();
   let created = 0;
   await db.transaction(async (tx) => {
@@ -2917,8 +3704,10 @@ export async function rolloverLeaveBalancesInDatabase(
           eq(employees.employmentConfirmationStatus, "Confirmed"),
           ...(employeeScopeId ? [eq(employees.id, employeeScopeId)] : []),
         ),
-      );
-    for (const employee of staff)
+      )
+      .orderBy(asc(employees.id));
+    for (const employee of staff) {
+      await lockLeaveBudget(tx, organisationId, employee.id);
       for (const policy of policies) {
         const eligibility = getLeaveEligibility(policy);
         if (eligibility.genderRestriction && employee.gender !== eligibility.genderRestriction)
@@ -2949,7 +3738,20 @@ export async function rolloverLeaveBalancesInDatabase(
             ),
           )
           .limit(1);
+        const nextRows =
+          policy.type === "Annual"
+            ? await budgetRows(
+                tx,
+                organisationId,
+                employee.id,
+                policy.id,
+                leaveYear,
+                settings.leaveYearStart,
+              )
+            : [];
+        const bookings = approvedAdvanceRows(nextRows, leaveYear);
         let priorYearCarry = 0;
+        let priorYearPending = 0;
         if (policy.type === "Annual" && prior) {
           const [fullSettings] = await tx
             .select({ additionalSettings: appSettings.additionalSettings })
@@ -2972,27 +3774,52 @@ export async function rolloverLeaveBalancesInDatabase(
             },
           );
           priorYearCarry = carryState.remaining;
+          if (
+            nextRows.some((row) => budgetSnapshot(row).advanceCarryoverFromYear === leaveYear - 1)
+          ) {
+            priorYearPending = pendingDrawingCurrentDays(
+              await budgetRows(
+                tx,
+                organisationId,
+                employee.id,
+                policy.id,
+                leaveYear - 1,
+                settings.leaveYearStart,
+              ),
+              carryState,
+            );
+          }
         }
         const carry = Math.max(
           0,
-          Math.min(Number(prior?.balance ?? 0) - priorYearCarry, Number(policy.carryForwardLimit)),
+          Math.min(
+            Number(prior?.balance ?? 0) - priorYearCarry - priorYearPending,
+            Number(policy.carryForwardLimit),
+          ),
         );
-        const [override] = await tx
-          .select({ days: employeeLeaveEntitlementOverrides.days })
-          .from(employeeLeaveEntitlementOverrides)
-          .where(
-            and(
-              eq(employeeLeaveEntitlementOverrides.employeeId, employee.id),
-              eq(employeeLeaveEntitlementOverrides.policyId, policy.id),
-              sql`${employeeLeaveEntitlementOverrides.effectiveFrom} <= ${rolloverDate}`,
-              isNull(employeeLeaveEntitlementOverrides.archivedAt),
-            ),
-          )
-          .orderBy(desc(employeeLeaveEntitlementOverrides.effectiveFrom))
-          .limit(1);
-        const entitlement = Number(override?.days ?? policy.baseEntitlementDays);
-        const total = entitlement + carry;
-        if (total <= 0) continue;
+        const entitlement = await yearlyEntitlement(
+          tx,
+          organisationId,
+          employee.id,
+          policy,
+          rolloverDate,
+        );
+        const bookedDays = sumBookedDays(bookings);
+        const bookedCarry = bookings.reduce((total, row) => {
+          const snapshot = budgetSnapshot(row);
+          return (
+            total +
+            (snapshot.advanceCarryoverFromYear === leaveYear - 1
+              ? (snapshot.advanceCarryoverDays ?? Number(row.workingDaysRequested))
+              : 0)
+          );
+        }, 0);
+        if (bookedCarry > carry || bookedDays - bookedCarry > entitlement)
+          throw new Error(
+            "Approved advance leave exceeds the allowance or carryover available at rollover. HR must reconcile the balance before rollover.",
+          );
+        const total = entitlement + carry - bookedDays;
+        if (total <= 0 && bookedDays === 0) continue;
         const balanceId = randomUUID();
         await tx.insert(leaveBalances).values({
           id: balanceId,
@@ -3034,8 +3861,25 @@ export async function rolloverLeaveBalancesInDatabase(
             createdBy: actor.userId,
             updatedBy: actor.userId,
           } as typeof leaveTransactions.$inferInsert);
+        for (const booking of bookings)
+          await tx.insert(leaveTransactions).values({
+            id: randomUUID(),
+            organisationId,
+            employeeId: employee.id,
+            policyId: policy.id,
+            date: booking.startDate,
+            transactionType: "Approved Leave",
+            days: String(-Number(booking.workingDaysRequested)),
+            reason: `Posted approved advance leave for ${leaveYear} at rollover`,
+            referenceId: booking.id,
+            actorUserId,
+            createdAt: sql`clock_timestamp()`,
+            createdBy: actorUserId,
+            updatedBy: actorUserId,
+          });
         created += 1;
       }
+    }
     if (created)
       await tx.insert(auditEvents).values({
         organisationId,
@@ -3170,6 +4014,151 @@ export async function reconcileAnnualCarryExpiryInDatabase(
 }
 
 /** Durable idempotent rollover entry point for the background worker. */
+/** Repair only untouched pending routes; never rewrite a real approval decision. */
+async function repairDuplicateSpecialLeaveRoutes(
+  organisationId: string,
+  actor: { userId: string; employeeId: string | null; role: string },
+) {
+  const db = getDatabaseClient();
+  const [pending, hrAccounts] = await Promise.all([
+    db
+      .select({ request: leaveRequests, supervisorId: employees.lineManagerId })
+      .from(leaveRequests)
+      .innerJoin(
+        employees,
+        and(
+          eq(employees.id, leaveRequests.employeeId),
+          eq(employees.organisationId, organisationId),
+          isNull(employees.archivedAt),
+        ),
+      )
+      .where(
+        and(
+          eq(leaveRequests.organisationId, organisationId),
+          isNull(leaveRequests.archivedAt),
+          eq(leaveRequests.status, "Pending Line Manager"),
+          sql`${leaveRequests.policySnapshot} ? 'specialRequest'`,
+        ),
+      ),
+    db
+      .selectDistinct({ employeeId: users.employeeId })
+      .from(users)
+      .innerJoin(userRoles, eq(userRoles.userId, users.id))
+      .innerJoin(roles, eq(roles.id, userRoles.roleId))
+      .where(
+        and(
+          eq(users.organisationId, organisationId),
+          eq(users.status, "Active"),
+          isNull(users.archivedAt),
+          eq(roles.code, "HR"),
+        ),
+      ),
+  ]);
+  for (const { request, supervisorId } of pending) {
+    if (!supervisorId) continue;
+    const snapshot = request.policySnapshot as LeaveRequest["policySnapshot"];
+    const countryManagerId = snapshot.specialRequest?.countryManagerEmployeeId;
+    if (!snapshot.specialRequest || !countryManagerId || countryManagerId === request.employeeId)
+      continue;
+    const chain = request.chainApprovals as LeaveRequest["chainApprovals"];
+    if (
+      chain.map((step) => `${step.role}:${step.status}`).join("|") !==
+      "Line Manager:Pending|Country Manager:Pending|HR:Pending"
+    )
+      continue;
+    const eligibleHrIds = hrAccounts.flatMap((item) =>
+      item.employeeId && item.employeeId !== request.employeeId ? [item.employeeId] : [],
+    );
+    if (eligibleHrIds.length === 0) continue;
+    const routing = specialLeaveSupervisorRouting({
+      supervisorId,
+      countryManagerId,
+      hrReviewerIds: eligibleHrIds,
+    });
+    if (!routing.skipSupervisor) continue;
+    const special = { ...snapshot.specialRequest };
+    if (eligibleHrIds.every((id) => id === supervisorId))
+      delete special.excludedHrReviewerEmployeeId;
+    await db.transaction(async (tx) => {
+      const [recipient] = await tx
+        .select({ id: users.id })
+        .from(users)
+        .where(
+          and(
+            eq(users.organisationId, organisationId),
+            eq(users.employeeId, countryManagerId),
+            eq(users.status, "Active"),
+            isNull(users.archivedAt),
+          ),
+        )
+        .limit(1);
+      if (!recipient) return;
+      const changed = await tx
+        .update(leaveRequests)
+        .set({
+          status: "Pending HR",
+          chainApprovals: chain.slice(1),
+          policySnapshot: { ...snapshot, specialRequest: special },
+          updatedAt: new Date(),
+          updatedBy: actor.userId,
+          recordVersion: request.recordVersion + 1,
+        })
+        .where(
+          and(
+            eq(leaveRequests.organisationId, organisationId),
+            eq(leaveRequests.id, request.id),
+            eq(leaveRequests.status, "Pending Line Manager"),
+            eq(leaveRequests.recordVersion, request.recordVersion),
+            isNull(leaveRequests.archivedAt),
+          ),
+        )
+        .returning({ id: leaveRequests.id });
+      if (!changed.length) return;
+      await tx
+        .insert(notifications)
+        .values({
+          organisationId,
+          recipientUserId: recipient.id,
+          type: "leave_approval",
+          title: "Special leave awaiting your review",
+          message: "A special leave request is ready for your decision.",
+          priority: "High",
+          status: "Unread",
+          deduplicationKey: `leave-repair-country-${request.id}-${recipient.id}`,
+          link: {
+            entityType: "leave-request",
+            entityId: request.id,
+            path: "/staff/leave-approvals",
+          },
+          createdBy: actor.userId,
+          updatedBy: actor.userId,
+        })
+        .onConflictDoNothing();
+      await tx.insert(auditEvents).values({
+        organisationId,
+        actorUserId: actor.userId,
+        actorEmployeeId: actor.employeeId,
+        actorDisplayName: "VIA background worker",
+        activeRole: actor.role,
+        actorRoles: [actor.role],
+        action: "deduplicate-approval-routing",
+        module: "leave",
+        entityType: "leave-request",
+        entityId: request.id,
+        beforeSummary: { status: request.status, chain },
+        afterSummary: {
+          status: "Pending HR",
+          chain: chain.slice(1),
+          duplicateSupervisorEmployeeId: supervisorId,
+        },
+        reason:
+          "Removed a duplicate pending supervisor stage for the same person. No decision changed.",
+        riskLevel: "Medium",
+      });
+    });
+  }
+}
+
 export async function processScheduledLeaveRollover(now = new Date()): Promise<{
   organisations: number;
   balancesCreated: number;
@@ -3200,6 +4189,7 @@ export async function processScheduledLeaveRollover(now = new Date()): Promise<{
       .orderBy(sql`CASE WHEN ${roles.code} = 'Super Admin' THEN 0 ELSE 1 END`)
       .limit(1);
     if (!workerUser) continue;
+    await repairDuplicateSpecialLeaveRoutes(row.organisation.id, workerUser);
     const localDate = new Intl.DateTimeFormat("en-CA", {
       timeZone: row.settings.timezone,
       year: "numeric",

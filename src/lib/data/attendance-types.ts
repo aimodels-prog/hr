@@ -122,7 +122,8 @@ export interface AttendanceRecord extends BaseRecord {
   isEarlyDeparture: boolean;
 }
 
-export type CorrectionStatus = "Pending Manager" | "Pending HR" | "Approved" | "Rejected";
+export type CorrectionStatus =
+  "Pending Manager" | "Pending HR" | "Approved" | "Rejected" | "Cancelled";
 export type AttendanceCorrectionType = "Punch Correction" | "Missed Sign-out";
 
 export interface AttendanceCorrection extends BaseRecord {

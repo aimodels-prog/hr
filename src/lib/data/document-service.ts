@@ -2,6 +2,10 @@ import { encodeUploadFile } from "../upload-payload.ts";
 import { getApplicationDataServices } from "./application-data.ts";
 import { LocalRepository } from "./repository.ts";
 import { SYSTEM_CONTEXT } from "./types.ts";
+import {
+  employeeDocumentIsCurrent,
+  employeeDocumentUploadStatus,
+} from "./employee-document-filing.ts";
 import type {
   Employee,
   EmployeeDocument,
@@ -365,7 +369,12 @@ export class DocumentService {
     );
 
     // 2. Save document metadata
-    const initialStatus = "Pending Verification";
+    const initialStatus = employeeDocumentUploadStatus({
+      employeeId,
+      actorEmployeeId: actorContext.actor.employeeId,
+      actorIsHr: actorContext.actor.activeRole === "HR",
+      dependantId: metadata.dependantId,
+    });
 
     try {
       return this.documentRepo.create(
@@ -410,8 +419,8 @@ export class DocumentService {
     if (!oldDoc) throw new Error("Document to replace not found.");
     this.assertCanManage(oldDoc.employeeId, actorContext);
     if (oldDoc.status === "Replaced") throw new Error("This version has already been replaced.");
-    const targetId =
-      oldDoc.status === "Valid" ? oldDoc.id : (oldDoc.replacesDocumentId ?? oldDoc.id);
+    const oldIsCurrent = employeeDocumentIsCurrent(oldDoc.status);
+    const targetId = oldIsCurrent ? oldDoc.id : (oldDoc.replacesDocumentId ?? oldDoc.id);
     const target = this.documentRepo.getById(targetId);
     if (
       !target ||
@@ -481,7 +490,7 @@ export class DocumentService {
       );
 
       // Update old document status to replaced and link it
-      if (oldDoc.status !== "Valid")
+      if (!oldIsCurrent || newDoc.status === "On file")
         this.documentRepo.update(
           oldDoc.id,
           {
@@ -490,8 +499,12 @@ export class DocumentService {
           },
           actorContext,
         );
-      if (target.status === "Replaced" && target.id !== oldDoc.id)
-        this.documentRepo.update(target.id, { replacedById: newDoc.id }, actorContext);
+      if (target.id !== oldDoc.id && (target.status === "Replaced" || newDoc.status === "On file"))
+        this.documentRepo.update(
+          target.id,
+          { status: "Replaced", replacedById: newDoc.id },
+          actorContext,
+        );
 
       return newDoc;
     } catch (err) {

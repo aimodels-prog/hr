@@ -1,10 +1,12 @@
+import { STANDARD_WORKDAY_HOURS } from "./working-hours.ts";
+
 /** VIA's standard office day; extra presence never authorises overtime. */
 export const VIA_OFFICE_SCHEDULE = {
   start: "08:30",
   end: "17:30",
   breakStart: "13:00",
   breakEnd: "14:00",
-  workingHours: 8,
+  workingHours: STANDARD_WORKDAY_HOURS,
   breakMinutes: 60,
 } as const;
 
@@ -46,6 +48,7 @@ export function flexibleOfficeSchedule(
   clockOut?: string | null,
   dailyHours = 8,
   policy?: OfficeBreakPolicy | null,
+  countPresence = false,
 ) {
   const lunch = officeBreakWindow(policy);
   const parse = (value: string) => {
@@ -58,6 +61,10 @@ export function flexibleOfficeSchedule(
   let remaining = Math.round(dailyHours * 60);
   if (!Number.isFinite(remaining) || remaining <= 0 || remaining > 1440)
     throw new Error("Invalid working hours.");
+  if (countPresence) {
+    cursor += remaining;
+    remaining = 0;
+  }
   while (remaining > 0) {
     const day = Math.floor(cursor / 1440) * 1440;
     const lunchStart = day + lunch.startMinutes;
@@ -92,6 +99,16 @@ export function flexibleOfficeSchedule(
     isLate: false,
     isEarlyDeparture: Boolean(clockOut && end < cursor),
   };
+}
+
+/** Schedule against a nine-hour elapsed day while still recording break metadata. */
+export function flexibleAttendanceSchedule(
+  clockIn: string,
+  clockOut?: string | null,
+  dailyHours = STANDARD_WORKDAY_HOURS,
+  policy?: OfficeBreakPolicy | null,
+) {
+  return flexibleOfficeSchedule(clockIn, clockOut, dailyHours, policy, true);
 }
 
 /** Deduct only the part of lunch that overlaps the recorded attendance interval. */

@@ -6,6 +6,7 @@ import { auditEvents } from "../schema/system.ts";
 import type { AuditActorContext } from "./master-data.repository.server.ts";
 import {
   STATUS_GROUPS,
+  isProfileDecisionModule,
   requestDecisionOutcome,
   toTrackedRequest,
   type RequestDecision,
@@ -19,6 +20,12 @@ import {
   TRACKED_AUDIT_ACTION_PATTERN,
 } from "../../data/request-decision-snapshot.ts";
 import { reviewedEmployeeCurrentDetailsPolicy } from "../../data/request-tracking-detail-access.ts";
+import { canUseSelfAttendanceException } from "../../data/delegated-approval.ts";
+import { getApprovalRoutingSettingsInDatabase } from "./approval-routing.repository.server.ts";
+import {
+  isStaffCancellationModule,
+  staffCancellationAvailable,
+} from "../../data/request-cancellation.ts";
 
 // Static SQL expressions only. No caller-provided identifier or SQL is interpolated here.
 const independentReviewerMeta = (
@@ -30,7 +37,6 @@ const independentReviewerMeta = (
     | "Training"
     | "Visit"
     | "Time Away"
-    | "Document"
     | "Training Certificate"
     | "Employment Confirmation",
 ) =>
@@ -46,7 +52,7 @@ const reviewerRolesByModule: Record<string, readonly string[]> = {
   Training: ["HR", "Line Manager", "Employee"],
   "Training certificates": ["HR", "Employee"],
   "Profile updates": ["HR", "Employee"],
-  Documents: ["HR", "Employee"],
+  Documents: ["HR"],
   Objectives: ["HR", "Line Manager"],
   Performance: ["HR", "Line Manager"],
   Applications: ["HR"],
@@ -111,7 +117,7 @@ const sources = [
       independentReviewerMeta("Attendance Correction") +
       ")",
     details:
-      "jsonb_build_object('Correction type',r.correction_type,'Original clock in',r.original_clock_in::text,'Original clock out',r.original_clock_out::text,'Proposed clock in',r.proposed_clock_in::text,'Proposed clock out',r.proposed_clock_out::text,'Explanation',r.explanation)",
+      "jsonb_build_object('Correction type',r.correction_type,'Original clock in',r.original_clock_in::text,'Original clock out',r.original_clock_out::text,'Proposed clock in',r.proposed_clock_in::text,'Proposed clock out',r.proposed_clock_out::text,'Approved clock in',r.approved_clock_in::text,'Approved clock out',r.approved_clock_out::text,'Explanation',r.explanation)",
     reviewedBy: ["r.manager_reviewed_by", "r.hr_reviewed_by"],
     auditType: "attendance-correction",
     decisionActions: "^(approve|reject)$",
@@ -136,15 +142,15 @@ const sources = [
     table: "site_visit_requests",
     module: "Visits",
     status:
-      "CASE WHEN r.details->'extension'->>'status'='Pending' THEN 'Extension Pending' ELSE r.status::text END",
+      "CASE WHEN r.status IN ('Approved','Completed') AND r.details->'extension'->>'status'='Pending' THEN 'Extension Pending' ELSE r.status::text END",
     self: "'/staff/me/attendance'",
     hr: "'/staff/attendance'",
     meta:
-      "jsonb_build_object('submittedAt',r.requested_at,'hrAt',r.hr_reviewed_at,'hrBy',r.hr_reviewed_by,'hrComment',r.hr_notes,'extensionPending',coalesce(r.details->'extension'->>'status'='Pending',false)" +
+      "jsonb_build_object('submittedAt',r.requested_at,'hrAt',r.hr_reviewed_at,'hrBy',r.hr_reviewed_by,'hrComment',r.hr_notes,'extensionPending',r.status IN ('Approved','Completed') AND coalesce(r.details->'extension'->>'status'='Pending',false)" +
       independentReviewerMeta("Visit") +
       ")",
     details:
-      "jsonb_build_object('Date',r.date::text,'From',r.start_time,'Until',r.end_time,'Origin',r.origin,'Destination',r.destination,'Purpose',r.purpose)",
+      "jsonb_build_object('Date',r.date::text,'From',r.start_time,'Until',r.end_time,'Origin',r.origin,'Destination',r.destination,'Purpose',r.purpose,'Requested extension until',CASE WHEN r.details->'extension'->>'status'='Pending' THEN r.details->'extension'->>'endTime' END)",
     reviewedBy: ["r.hr_reviewed_by"],
     auditType: "site-visit",
     decisionActions: "^(approve|reject|extension-approve|extension-reject)$",
@@ -156,7 +162,7 @@ const sources = [
     hr: "'/staff/travel/' || r.id",
     meta: "jsonb_build_object('manager',r.manager_approval_status,'hr',r.hr_approval_status,'finance',r.accounts_approval_status,'approvalRoute',r.approval_route,'independentReviewerName',(SELECT coalesce(rev.preferred_name,rev.legal_name) FROM employees rev WHERE rev.organisation_id=r.organisation_id AND rev.id::text=r.approval_route->>'reviewerEmployeeId' LIMIT 1),'pendingParticipantManagers',(SELECT string_agg(DISTINCT coalesce(m.preferred_name,m.legal_name), ', ') FROM jsonb_array_elements(r.participants) p JOIN employees m ON m.organisation_id=r.organisation_id AND m.id::text=p->>'managerId' WHERE p->>'status'='Pending'),'managerAt',r.manager_approved_at,'managerBy',r.manager_approved_by,'hrAt',r.hr_approved_at,'hrBy',r.hr_approved_by,'financeAt',r.accounts_approved_at,'financeBy',r.accounts_approved_by,'closedAt',r.closed_at,'closedBy',r.closed_by)",
     details:
-      "jsonb_build_object('Destination',r.destination,'Purpose',r.purpose,'Dates',r.start_date::text || ' to ' || r.end_date::text,'Estimated cost',r.total_estimate::text || ' ' || r.currency,'Notes',r.notes)",
+      "jsonb_build_object('Destination',r.destination,'Purpose',r.purpose,'Dates',r.start_date::text || ' to ' || r.end_date::text,'Estimated cost',r.total_estimate::text || ' ' || r.currency,'Actual reimbursement',r.actual_total_omr::text || ' OMR','Cost difference',r.variance_explanation,'Notes',r.notes)",
     reviewedBy: [
       "r.manager_approved_by",
       "r.hr_approved_by",
@@ -165,7 +171,7 @@ const sources = [
     ],
     auditType: "travel-request",
     decisionActions:
-      "^((approve|reject)-(manager|hr|accounts|independent-review|participation)|close|reject)$",
+      "^((approve|reject)-(manager|hr|accounts|independent-review|participation)|booking-(approve|reject)|close|reject)$",
   },
   {
     table: "training_requests",
@@ -190,6 +196,7 @@ const sources = [
     meta: "jsonb_build_object('hrAt',r.reviewed_at,'hrBy',r.reviewer_id,'hrComment',r.review_notes)",
     details: "jsonb_build_object('Requested changes',r.changes::text,'HR notes',r.review_notes)",
     reviewedBy: ["r.reviewer_id"],
+    auditType: "profile-change-request",
   },
   {
     table: "employees",
@@ -238,15 +245,15 @@ const sources = [
     status: "CASE WHEN r.replaced_by_id IS NOT NULL THEN 'Replaced' ELSE r.status::text END",
     details:
       "jsonb_build_object('Document type',initcap(replace(r.type::text,'_',' ')),'Issue date',r.issue_date::text,'Expiry date',r.expiry_date::text,'Issuing authority',r.issuing_authority,'Issuing country',r.issuing_country,'Notes',r.notes)",
-    self: "'/staff/me/profile'",
-    reviewedSelf: "'/staff/independent-record-reviews#review=' || r.id",
-    hr: "'/staff/employees/' || r.employee_id || '#documents'",
-    meta:
-      "jsonb_build_object('hrComment',r.rejection_reason" +
-      independentReviewerMeta("Document") +
-      ")",
+    self: "'/staff/me/profile#section=documents&document=' || r.id",
+    hr: "'/staff/employees/' || r.employee_id || '#section=documents&document=' || r.id",
+    meta: `jsonb_build_object('hrComment',r.rejection_reason,'hasHrVerifier',EXISTS (
+       SELECT 1 FROM users u JOIN user_roles ur ON ur.organisation_id=u.organisation_id AND ur.user_id=u.id
+       JOIN roles rr ON rr.id=ur.role_id WHERE u.organisation_id=r.organisation_id
+         AND u.status='Active' AND u.archived_at IS NULL AND rr.code='HR'
+         AND u.employee_id IS DISTINCT FROM r.employee_id))`,
     auditType: "employee-document",
-    decisionActions: "^(verify|reject)$",
+    decisionActions: "^(verify|reject|file-self-upload)$",
   },
   {
     table: "employee_goals",
@@ -258,7 +265,7 @@ const sources = [
       "jsonb_build_object('Objective',r.title,'Description',r.description,'Success measure',r.success_measure,'Target',r.target_value,'Dates',r.start_date::text || ' to ' || r.due_date::text,'Progress',r.progress_percent::text || '%')",
     reviewedBy: ["r.approved_by"],
     auditType: "employee-goal",
-    decisionActions: "^(approve|reject|return)$",
+    decisionActions: "^(approve|reject|return|complete)$",
   },
   {
     table: "performance_reviews",
@@ -308,8 +315,8 @@ const sources = [
     details:
       "jsonb_build_object('Position',r.position,'Grade',r.grade,'Start date',r.start_date::text,'Location',r.location,'Conditions',r.conditions)",
     reviewedBy: ["r.approved_by"],
-    auditType: "job-offer",
-    decisionActions: "^(approve|reject|return)$",
+    auditType: "offer",
+    decisionActions: "^(manager-(approve|return)|approve|reject|return)$",
   },
   {
     table: "payroll_periods",
@@ -324,7 +331,7 @@ const sources = [
     details:
       "jsonb_build_object('Period',r.start_date::text || ' to ' || r.end_date::text,'Cutoff date',r.cutoff_date::text,'Payment date',r.payment_date::text,'Notes',r.notes)",
     auditType: "payroll-period",
-    decisionActions: "^(approve|lock|reopen)$",
+    decisionActions: "^(approve|return|lock|reopen)$",
   },
 ] satisfies Array<{
   table: string;
@@ -356,7 +363,10 @@ export async function listTrackedRequests(
     module?: string | undefined;
     group?: RequestGroup | undefined;
     requestId?: string | undefined;
+    employeeId?: string | undefined;
     includeDetails?: boolean | undefined;
+    /** Set only after the server finds an active inbox task for this exact request. */
+    includeAssignedReview?: boolean | undefined;
   },
 ) {
   const actorUserId = actor.userId;
@@ -364,6 +374,8 @@ export async function listTrackedRequests(
   if (input.scope !== "my" && input.scope !== "organisation" && input.scope !== "reviewed")
     throw new Error("Unknown request scope.");
   const hr = input.scope === "organisation";
+  if (input.employeeId && !hr)
+    throw new Error("Staff filters require organisation request access.");
   const reviewed = input.scope === "reviewed";
   if (hr && !["HR", "Super Admin"].includes(actor.activeRole ?? ""))
     throw new Error("Only HR can view the organisation request tracker.");
@@ -463,7 +475,8 @@ export async function listTrackedRequests(
       e.work_email employee_email, coalesce(m.preferred_name,m.legal_name) manager_name,
       creator.display_name created_by_name, ${sql.raw(status)}::text status, r.created_at, r.updated_at, r.archived_at,
       ${sql.raw(actionExpression)} action_url,
-      ${sql.raw("meta" in source ? source.meta : "'{}'::jsonb")} metadata,
+      (${sql.raw("meta" in source ? source.meta : "'{}'::jsonb")} ${hr && isProfileDecisionModule(source.module) ? sql`|| jsonb_build_object('profileDecisionVersion',r.record_version)` : sql``}
+      ${!hr && !reviewed && input.includeDetails && isStaffCancellationModule(source.module) && source.table !== "employees" ? sql`|| jsonb_build_object('ownRecordVersion',r.record_version)` : sql``}) metadata,
       ${detailsExpression} details
       FROM ${sql.raw(source.table)} r
       LEFT JOIN employees e ON e.id=${sql.raw(employee)} AND e.organisation_id=${organisationId}
@@ -475,7 +488,14 @@ export async function listTrackedRequests(
           OR (${sql.raw(status)})::text IN ('Approved','Rejected','Declined','Valid','Verified','Replaced','Pre-authorised','Completed','Closed','Taken','Locked','Payroll Locked')
           OR ${historicDecision})
         AND ${hr || reviewed ? sql`true` : sql`${sql.raw(employee)}=${actor.employeeId}::uuid`}
-        AND ${reviewed ? reviewFilter : sql`true`}`;
+        AND ${input.employeeId ? sql`${sql.raw(employee)}=${input.employeeId}::uuid` : sql`true`}
+        AND ${
+          reviewed
+            ? input.includeAssignedReview && input.requestId && input.module === source.module
+              ? sql`(${reviewFilter} OR (r.id::text=${input.requestId} AND r.archived_at IS NULL))`
+              : reviewFilter
+            : sql`true`
+        }`;
     });
   if (!branches.length) return { total: 0, page: input.page, pageSize: 30, rows: [] };
   const groupCases = Object.entries(STATUS_GROUPS).map(
@@ -493,7 +513,7 @@ export async function listTrackedRequests(
   const db = getDatabaseClient();
   const [result] = await db.execute(sql`
     WITH source AS (${sql.join(branches, sql` UNION ALL `)}), classified AS (
-      SELECT *, CASE WHEN archived_at IS NOT NULL THEN 'Closed' ELSE CASE ${sql.join(groupCases, sql` `)} WHEN status ~* 'pending|awaiting' OR status='New' THEN 'Waiting' ELSE 'In progress' END END request_group FROM source
+      SELECT *, CASE WHEN archived_at IS NOT NULL THEN 'Closed' WHEN (module='Visits' AND metadata->>'extensionPending'='true') OR (module='Payroll' AND status='Prepared') THEN 'Waiting' ELSE CASE ${sql.join(groupCases, sql` `)} WHEN status ~* 'pending|awaiting' OR status='New' THEN 'Waiting' ELSE 'In progress' END END request_group FROM source
     ), filtered AS (SELECT * FROM classified WHERE ${filters})
     SELECT (SELECT count(*)::int FROM filtered) total,
       coalesce((SELECT jsonb_agg(page_rows) FROM (SELECT id,module,title,employee_id,employee_name,manager_name,created_by_name,status,created_at,updated_at,archived_at,action_url,metadata,details FROM filtered ORDER BY updated_at DESC,module,id LIMIT 30 OFFSET ${(input.page - 1) * 30}) page_rows),'[]'::jsonb) rows`);
@@ -570,10 +590,13 @@ export async function listTrackedRequests(
       submissionsByRecord.set(key, submissions);
       continue;
     }
-    if (!("decisionActions" in source)) continue;
-    if (!new RegExp(source.decisionActions, "i").test(audit.action)) continue;
     const action = audit.action.toLowerCase();
     const outcome = requestDecisionOutcome(action);
+    if (
+      outcome !== "Cancelled" &&
+      (!("decisionActions" in source) || !new RegExp(source.decisionActions, "i").test(action))
+    )
+      continue;
     const stage = /-(manager|hr|accounts)$/.exec(action)?.[1];
     const chainRole = ["chain", "amendmentChain"]
       .flatMap((chainKey) => {
@@ -620,15 +643,39 @@ export async function listTrackedRequests(
         actualReviewerUserIds: actualReviewerUserIdsByRecord.get(key) ?? new Set<string>(),
       });
     const snapshot = mayReadSnapshot ? parseRequestDecisionSnapshot(source.module, after) : null;
+    const delegation = after["onBehalfOf"];
+    const represented =
+      delegation &&
+      typeof delegation === "object" &&
+      "role" in delegation &&
+      typeof delegation.role === "string"
+        ? "name" in delegation && typeof delegation.name === "string"
+          ? delegation.name
+          : delegation.role
+        : null;
     decisions.push({
       ...(audit.actorUserId ? { actorId: audit.actorUserId } : {}),
       actorName: audit.actorName,
-      role,
+      role:
+        after["selfApprovalException"] === true
+          ? `Super Admin · own-request exception${represented && represented !== "HR" ? ` on behalf of ${represented}` : ""}`
+          : represented
+            ? `${audit.role || "Super Admin"} on behalf of ${represented}`
+            : role,
       outcome,
       at: audit.at,
+      ...(source.module === "Attendance corrections" &&
+      outcome === "Approved" &&
+      audit.role === "Super Admin" &&
+      after["method"] === "manual-attendance-edit"
+        ? { method: "manual-attendance-edit" as const }
+        : {}),
       ...(typeof after["status"] === "string" ? { statusAfter: after["status"] } : {}),
       ...(snapshot ? { snapshot } : {}),
-      ...(mayReadSnapshot && ["Profile updates", "Timesheets"].includes(source.module) && !snapshot
+      ...(outcome !== "Cancelled" &&
+      mayReadSnapshot &&
+      ["Profile updates", "Timesheets"].includes(source.module) &&
+      !snapshot
         ? { snapshotUnavailable: true }
         : {}),
       ...((!reviewed || actor.activeRole === "HR" || audit.actorUserId === actorUserId) &&
@@ -638,12 +685,23 @@ export async function listTrackedRequests(
     });
     decisionsByRecord.set(key, decisions);
   }
+  const isOwnPendingAttendanceRow = (row: RequestRow) =>
+    row.status === "Pending HR" &&
+    (row.module === "Visits" || row.module === "Attendance corrections") &&
+    row.employee_id === actor.employeeId;
+  const selfAttendanceApproverEmployeeId =
+    actor.activeRole === "Super Admin" &&
+    actor.roles?.includes("HR") &&
+    payload.rows.some(isOwnPendingAttendanceRow)
+      ? (await getApprovalRoutingSettingsInDatabase(organisationId))
+          .selfAttendanceApproverEmployeeId
+      : null;
   return {
     total: payload.total,
     page: input.page,
     pageSize: 30,
     rows: payload.rows.map((row) => {
-      const safeRow =
+      let safeRow =
         reviewed && actor.activeRole !== "HR"
           ? {
               ...row,
@@ -652,13 +710,33 @@ export async function listTrackedRequests(
               ),
             }
           : row;
+      if (
+        staffCancellationAvailable(row.module, row.status) &&
+        typeof row.metadata?.["ownRecordVersion"] === "number"
+      ) {
+        safeRow = {
+          ...safeRow,
+          metadata: { ...safeRow.metadata, cancellationVersion: row.metadata["ownRecordVersion"] },
+        };
+      }
       const request = toTrackedRequest(
         safeRow,
         decisionsByRecord.get(`${row.module}:${row.id}`) ?? [],
         reviewerNames,
         submissionsByRecord.get(`${row.module}:${row.id}`),
       );
-      return request;
+      const canSelfApprove =
+        request.decisionVersion &&
+        isOwnPendingAttendanceRow(row) &&
+        canUseSelfAttendanceException({
+          activeRole: actor.activeRole,
+          roles: actor.roles,
+          actorEmployeeId: actor.employeeId,
+          allowedEmployeeId: selfAttendanceApproverEmployeeId,
+          requestEmployeeId: row.employee_id,
+          hrStage: true,
+        });
+      return canSelfApprove ? { ...request, selfAttendanceApprovalAvailable: true } : request;
     }),
   };
 }

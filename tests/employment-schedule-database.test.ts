@@ -12,6 +12,10 @@ import {
   listScheduledEmploymentChangesInDatabase,
   cancelScheduledEmploymentChangeInDatabase,
 } from "../src/lib/db/repositories/employee.repository.server.ts";
+import {
+  createCollectionRecord,
+  listCollection,
+} from "../src/lib/db/repositories/master-data.repository.server.ts";
 
 const databaseUrl = process.env["VIA_HR_TEST_DATABASE_URL"]?.trim();
 if (databaseUrl) process.env["DATABASE_URL"] = databaseUrl;
@@ -89,6 +93,76 @@ test(
       );
       const employeeId = created.employeeId;
       await query`UPDATE employees SET employment_confirmation_status='Confirmed' WHERE id=${employeeId}`;
+      const design = await createCollectionRecord(org, "departments", { name: "Design" }, hr);
+      const engineer = await createCollectionRecord(
+        org,
+        "positions",
+        { name: "Structural Engineer", departmentId: design.id },
+        hr,
+      );
+      assert.equal(engineer.departmentId, design.id);
+      assert.equal(
+        (await listCollection(org, "positions")).find((item) => item.id === engineer.id)
+          ?.departmentId,
+        design.id,
+      );
+      await assert.rejects(
+        createCollectionRecord(
+          org,
+          "positions",
+          { name: "Invalid", departmentId: randomUUID() },
+          hr,
+        ),
+        /choose an active department/i,
+      );
+      for (const date of ["2026-09-30", "2026-10-01"]) {
+        await assert.rejects(
+          updateEmploymentRecordInDatabase(
+            org,
+            employeeId,
+            { position: "Structural Engineer" },
+            date,
+            "Test mismatched assignment",
+            hr,
+            beforeMidnight,
+          ),
+          /position does not belong/i,
+        );
+      }
+      await updateEmploymentRecordInDatabase(
+        org,
+        employeeId,
+        { department: "Design", position: "Structural Engineer" },
+        "2026-09-30",
+        "Test matching assignment",
+        hr,
+        beforeMidnight,
+      );
+      await assert.rejects(
+        updateEmploymentRecordInDatabase(
+          org,
+          employeeId,
+          { department: "Operations" },
+          "2026-09-30",
+          "Test mismatched department",
+          hr,
+          beforeMidnight,
+        ),
+        /position does not belong/i,
+      );
+      const [assignment] =
+        await query`SELECT department_id, position_id FROM employees WHERE id=${employeeId}`;
+      assert.equal(assignment?.department_id, design.id);
+      assert.equal(assignment?.position_id, engineer.id);
+      await updateEmploymentRecordInDatabase(
+        org,
+        employeeId,
+        { department: "Operations", position: "Coordinator" },
+        "2026-09-30",
+        "Restore original shared position",
+        hr,
+        beforeMidnight,
+      );
       const siteLocation = randomUUID();
       await query`INSERT INTO locations (id,organisation_id,name,code,is_active,order_index,created_by,updated_by)
         VALUES (${siteLocation},${org},'Site','SITE',true,2,${authorId},${authorId})`;

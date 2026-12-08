@@ -1,12 +1,16 @@
 import "@tanstack/react-start/server-only";
 import { officeCredits } from "./office-exception.repository.server.ts";
-import { recordedDailyHours, recordedAttendanceHours } from "../../data/recorded-hours.ts";
+import { recordedAttendanceHours } from "../../data/recorded-hours.ts";
 import { getAttendanceTrackingPolicy } from "./attendance-tracking.repository.server.ts";
 import { isAttendanceTracked } from "../../data/attendance-tracking.ts";
 import { and, eq, gte, inArray, isNull, lte, sql } from "drizzle-orm";
 import { getDatabaseClient } from "../client.ts";
 import { employees } from "../schema/employee.ts";
 import { departments, locations, publicHolidays } from "../schema/master-data.ts";
+import {
+  WEEKLY_ATTENDANCE_DAY_HOURS,
+  WEEKLY_ATTENDANCE_GOAL_HOURS,
+} from "../../data/weekly-goal-message.ts";
 import { appSettings } from "../schema/organisation.ts";
 import {
   attendancePolicies,
@@ -50,7 +54,6 @@ export async function getWorkforceAnalytics(
         timezone: appSettings.timezone,
         workingDays: appSettings.workingDays,
         dailyHours: appSettings.standardDailyHours,
-        weeklyHours: appSettings.standardWeeklyHours,
         yearStart: appSettings.leaveYearStart,
       })
       .from(appSettings)
@@ -76,7 +79,6 @@ export async function getWorkforceAnalytics(
         department: departments.name,
         office: locations.name,
         timezone: locations.timezone,
-        weeklyHours: employees.weeklyHours,
       })
       .from(employees)
       .innerJoin(
@@ -113,10 +115,7 @@ export async function getWorkforceAnalytics(
   const startDate = dates[0]!;
   const endDate = dates[dates.length - 1]!;
   const ids = people.map((employee) => employee.id);
-  const dailyHours = recordedDailyHours(
-    Number(policyRows[0]?.dailyHours ?? settings.dailyHours),
-    policyRows[0]?.breakMinutes ?? 60,
-  );
+  const dailyHours = Number(policyRows[0]?.dailyHours ?? settings.dailyHours);
   const [records, leave, holidays, pendingVisits, recruitment, leaveQueue, visits] =
     await Promise.all([
       ids.length
@@ -168,7 +167,11 @@ export async function getWorkforceAnalytics(
             )
         : [],
       db
-        .select({ date: publicHolidays.holidayDate, locationId: publicHolidays.locationId })
+        .select({
+          date: publicHolidays.holidayDate,
+          locationId: publicHolidays.locationId,
+          creditedHours: publicHolidays.creditedHours,
+        })
         .from(publicHolidays)
         .where(
           and(
@@ -273,7 +276,7 @@ export async function getWorkforceAnalytics(
     if (index >= 0) effectiveRecords[index] = row;
     else effectiveRecords.push(row);
   }
-  const daily = calculateAttendanceAnalytics({
+  const attendanceInput: Parameters<typeof calculateAttendanceAnalytics>[0] = {
     today,
     now: at,
     tracking,
@@ -294,7 +297,17 @@ export async function getWorkforceAnalytics(
     remoteWork: leave.filter(isRemoteWorkMarker),
     holidays,
     pendingVisits,
-  });
+  };
+  const daily = calculateAttendanceAnalytics(attendanceInput);
+  const weeklyAttendanceDays =
+    scope === "self"
+      ? dailyHours === WEEKLY_ATTENDANCE_DAY_HOURS
+        ? daily
+        : calculateAttendanceAnalytics({
+            ...attendanceInput,
+            dailyHours: WEEKLY_ATTENDANCE_DAY_HOURS,
+          })
+      : undefined;
   const departmentCounts = new Map<string, number>();
   const officeCounts = new Map<string, number>();
   const statusCounts = new Map<string, number>();
@@ -366,7 +379,8 @@ export async function getWorkforceAnalytics(
     startDate,
     endDate,
     dailyHours,
-    weeklyGoalHours: Number(people[0]?.weeklyHours ?? settings.weeklyHours),
+    weeklyGoalHours: WEEKLY_ATTENDANCE_GOAL_HOURS,
+    ...(weeklyAttendanceDays ? { weeklyAttendanceDays } : {}),
     weekStartDay: timesheetSettingRows[0]?.weekStartDay ?? 1,
     workingDays: settings.workingDays,
     offices: counts(officeCounts),

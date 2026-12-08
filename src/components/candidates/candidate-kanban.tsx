@@ -1,4 +1,5 @@
 import { useState } from "react";
+import type { ReactNode } from "react";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { Badge } from "@/components/ui/badge";
 import { ShieldAlert, Archive } from "lucide-react";
@@ -17,6 +18,7 @@ interface CandidateKanbanProps {
   onArchive: (candidate: KanbanCandidate) => void;
   onRemarkSaved: () => Promise<void> | void;
   canEditRemarks: boolean;
+  renderPoolActions?: (candidate: KanbanCandidate) => ReactNode;
 }
 
 const KANBAN_STAGES = [
@@ -37,6 +39,7 @@ export function CandidateKanban({
   onArchive,
   onRemarkSaved,
   canEditRemarks,
+  renderPoolActions,
 }: CandidateKanbanProps) {
   const navigate = useNavigate();
   const [draggedId, setDraggedId] = useState<string | null>(null);
@@ -139,6 +142,7 @@ export function CandidateKanban({
                       canEdit={canEditRemarks}
                       onSaved={onRemarkSaved}
                     />
+                    {renderPoolActions?.(candidate)}
 
                     <label className="mb-2 block text-xs text-muted-foreground">
                       Move to stage

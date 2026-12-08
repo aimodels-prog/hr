@@ -7,7 +7,6 @@ import { appSettings } from "../schema/organisation.ts";
 import { employees } from "../schema/employee.ts";
 import { auditEvents } from "../schema/system.ts";
 import type { AuditActorContext } from "./master-data.repository.server.ts";
-import { recordedDailyHours } from "../../data/recorded-hours.ts";
 import type { OfficeExceptionType, OfficeCredit } from "../../data/office-exceptions.ts";
 
 type Db = ReturnType<typeof getDatabaseClient>;
@@ -94,12 +93,7 @@ export async function saveOfficeException(
       employeeIds: ids,
       scopeLabel: input.scope,
       countAsWorked: input.countAsWorked,
-      dailyHours: String(
-        recordedDailyHours(
-          Number(policy?.standardDailyHours ?? settings.standardDailyHours),
-          policy?.defaultBreakMinutes ?? 60,
-        ),
-      ),
+      dailyHours: String(policy?.standardDailyHours ?? settings.standardDailyHours),
       createdBy: actor.userId!,
       updatedBy: actor.userId!,
     });

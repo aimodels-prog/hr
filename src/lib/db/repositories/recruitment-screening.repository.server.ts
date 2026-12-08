@@ -35,6 +35,7 @@ import {
   interviews,
   candidatePreparationRuns,
   candidateRecommendations,
+  candidateShortlistFolders,
   candidateScoreRuns,
   candidateVacancyMatches,
   candidates,
@@ -86,6 +87,7 @@ export async function shortlistCandidateApplicationInDatabase(
   vacancyId: string,
   candidateId: string,
   actor: AuditActorContext,
+  folderId?: string,
 ): Promise<void> {
   recruiter(actor);
   const actorUserId = actor.userId!;
@@ -111,8 +113,12 @@ export async function shortlistCandidateApplicationInDatabase(
       .for("update")
       .limit(1);
     if (!application || application.archivedAt) throw new Error("Application not found.");
-    if (application.status === "Shortlisted") return;
-    if (!["New", "On Hold"].includes(application.status))
+    if (
+      application.status === "Shortlisted" &&
+      (!folderId || application.shortlistFolderId === folderId)
+    )
+      return;
+    if (!["New", "On Hold", "Shortlisted"].includes(application.status))
       throw new Error("This application cannot be shortlisted from its current stage.");
     if (!application.consentGiven)
       throw new Error("Candidate consent is required before shortlisting.");
@@ -130,10 +136,26 @@ export async function shortlistCandidateApplicationInDatabase(
     )
       throw new Error("This candidate is not available for shortlisting.");
     if (candidate.doNotContact) throw new Error("This candidate is marked Do Not Contact.");
+    const [folder] = folderId
+      ? await tx
+          .select({ id: candidateShortlistFolders.id, name: candidateShortlistFolders.name })
+          .from(candidateShortlistFolders)
+          .where(
+            and(
+              eq(candidateShortlistFolders.organisationId, organisationId),
+              eq(candidateShortlistFolders.id, folderId),
+              isNull(candidateShortlistFolders.archivedAt),
+            ),
+          )
+          .limit(1)
+      : [];
+    if (folderId && !folder)
+      throw new Error("That shortlist folder is no longer available. Choose another folder.");
     await tx
       .update(candidateApplications)
       .set({
         status: "Shortlisted",
+        shortlistFolderId: folder?.id ?? null,
         updatedAt: new Date(),
         updatedBy: actorUserId,
         recordVersion: sql`${candidateApplications.recordVersion} + 1`,
@@ -156,13 +178,23 @@ export async function shortlistCandidateApplicationInDatabase(
       actorDisplayName: actor.displayName,
       activeRole: actor.activeRole,
       actorRoles: actor.roles ?? [],
-      action: "shortlist",
+      action: application.status === "Shortlisted" ? "move-shortlist-folder" : "shortlist",
       module: "recruitment",
       entityType: "candidate-application",
       entityId: application.id,
-      beforeSummary: { status: application.status },
-      afterSummary: { status: "Shortlisted", interviewSelected: false },
-      reason: "HR shortlisted the application for this vacancy",
+      beforeSummary: {
+        status: application.status,
+        shortlistFolderId: application.shortlistFolderId,
+      },
+      afterSummary: {
+        status: "Shortlisted",
+        shortlistFolderId: folder?.id ?? null,
+        shortlistFolderName: folder?.name ?? null,
+      },
+      reason:
+        application.status === "Shortlisted"
+          ? "Moved shortlisted application to another folder"
+          : "HR shortlisted the application for this vacancy",
       riskLevel: "Medium",
     });
   });
@@ -242,6 +274,7 @@ export async function unshortlistCandidateApplicationInDatabase(
       .update(candidateApplications)
       .set({
         status: "New",
+        shortlistFolderId: null,
         hrInterviewRecommendationId: null,
         updatedAt: new Date(),
         updatedBy: actorUserId,

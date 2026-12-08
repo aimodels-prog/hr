@@ -1,6 +1,18 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { flexibleOfficeSchedule } from "../src/lib/data/office-schedule.ts";
+import {
+  flexibleAttendanceSchedule,
+  flexibleOfficeSchedule,
+} from "../src/lib/data/office-schedule.ts";
+
+test("the active attendance schedule uses nine elapsed hours even when lunch does not overlap", () => {
+  const late = flexibleAttendanceSchedule("14:30", "23:30");
+  assert.equal(late.expectedOut, "23:30");
+  assert.equal(late.elapsedMinutes, 9 * 60);
+  assert.equal(late.breakMinutes, 0);
+  assert.equal(flexibleAttendanceSchedule("06:30", "15:30").expectedOut, "15:30");
+  assert.equal(flexibleAttendanceSchedule("08:30", "17:00").isEarlyDeparture, true);
+});
 
 test("flexible arrivals produce eight-hour working days excluding lunch", () => {
   for (const [arrival, departure] of [

@@ -8,6 +8,7 @@ import {
   decideTimeAway,
 } from "../src/lib/db/repositories/time-away.repository.server.ts";
 import { closeDatabaseConnection } from "../src/lib/db/client.ts";
+import { cancelOwnPendingRequestInDatabase } from "../src/lib/db/repositories/request-cancellation.repository.server.ts";
 const url = process.env["VIA_HR_TEST_DATABASE_URL"];
 test(
   "time away protects teams, prevents duplicate periods and serialises paid HR decisions without creating payroll or leave transactions",
@@ -98,6 +99,22 @@ test(
       ]);
       assert.equal(decisions.filter((r) => r.status === "fulfilled").length, 1);
       assert.equal((await listTimeAway(org, input.date, employeeActor)).rows[0]!.recordVersion, 2);
+      const toCancel = await recordTimeAway(
+        org,
+        { ...input, startTime: "13:00", endTime: "14:00" },
+        employeeActor,
+      );
+      await assert.rejects(
+        cancelOwnPendingRequestInDatabase(org, "Time Away", toCancel, 1, hrActor),
+        /own request/,
+      );
+      await cancelOwnPendingRequestInDatabase(org, "Time Away", toCancel, 1, employeeActor);
+      const [cancelled] = await db`SELECT status,treatment FROM time_away WHERE id=${toCancel}`;
+      assert.deepEqual({ ...cancelled }, { status: "Cancelled", treatment: null });
+      await assert.rejects(
+        decideTimeAway(org, { ...decision, id: toCancel, version: 2 }, hrActor),
+        /already changed/,
+      );
       for (const table of [
         "attendance_records",
         "leave_transactions",

@@ -51,6 +51,7 @@ const DOCUMENT_TYPES: DocumentType[] = [
 
 const DOCUMENT_STATUSES: DocumentStatus[] = [
   "Pending Verification",
+  "On file",
   "Valid",
   "Rejected",
   "Replaced",

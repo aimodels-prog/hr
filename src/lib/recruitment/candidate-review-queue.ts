@@ -17,6 +17,7 @@ export interface CandidateReviewQueue {
     | "offer"
     | "closed";
   pipelineSearch: string;
+  folderFilter?: string;
   scrollY: number;
   listScrollTop: number;
 }
@@ -70,6 +71,7 @@ export function readCandidateReviewQueue(vacancyId: string): CandidateReviewQueu
         ? parsed.pipelineView!
         : "all",
       pipelineSearch: typeof parsed.pipelineSearch === "string" ? parsed.pipelineSearch : "",
+      folderFilter: typeof parsed.folderFilter === "string" ? parsed.folderFilter : "all",
       scrollY: typeof parsed.scrollY === "number" ? parsed.scrollY : 0,
       listScrollTop: typeof parsed.listScrollTop === "number" ? parsed.listScrollTop : 0,
     };

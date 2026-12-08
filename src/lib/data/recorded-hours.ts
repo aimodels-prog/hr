@@ -1,3 +1,18 @@
+function clockMinute(time?: string): number {
+  if (!time || !/^([01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)?$/.test(time)) return NaN;
+  return Number(time.slice(0, 2)) * 60 + Number(time.slice(3, 5));
+}
+
+/** Match the displayed punches, including breaks and excluding policy credits. */
+export function clockedAttendanceMinutes(record: {
+  clockIn?: string | undefined;
+  clockOut?: string | undefined;
+}): number | null {
+  const difference = clockMinute(record.clockOut) - clockMinute(record.clockIn);
+  if (!Number.isFinite(difference)) return null;
+  return difference < 0 ? difference + 1440 : difference;
+}
+
 /** Recorded presence includes breaks; it never grants overtime or changes punches. */
 export function recordedAttendanceHours(
   record:
@@ -18,16 +33,22 @@ export function recordedAttendanceHours(
     minutes =
       (new Date(record.clockOutAt).getTime() - new Date(record.clockInAt).getTime()) / 60_000;
   } else if (!record.clockInAt && !record.clockOutAt && record.clockIn && record.clockOut) {
-    const parse = (time: string) => {
-      if (!/^([01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)?$/.test(time)) return NaN;
-      return Number(time.slice(0, 2)) * 60 + Number(time.slice(3, 5));
-    };
-    minutes = parse(record.clockOut) - parse(record.clockIn);
-    if (minutes < 0) minutes += 1440;
+    minutes = clockedAttendanceMinutes(record) ?? 0;
   }
   return Number.isFinite(minutes) && minutes >= 0 && minutes <= 1440
     ? Number((minutes / 60).toFixed(2))
     : 0;
+}
+
+/** Use the same elapsed hours in attendance and timesheets. Cap only policy credits when requested. */
+export function timesheetAttendanceHours(
+  record: Parameters<typeof recordedAttendanceHours>[0],
+  creditLimit?: number,
+): number {
+  const hours = recordedAttendanceHours(record);
+  return record?.creditedHours !== undefined && creditLimit !== undefined
+    ? Math.min(hours, Math.max(0, creditLimit))
+    : hours;
 }
 
 /** Net work for timesheets; attendance itself continues to show elapsed presence.

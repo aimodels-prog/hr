@@ -1,4 +1,5 @@
 import type { CollectionState } from "./storage.ts";
+import { STANDARD_WORKDAY_HOURS, STANDARD_WORKWEEK_HOURS } from "./working-hours.ts";
 import type {
   AppSettings,
   AuditEvent,
@@ -324,8 +325,8 @@ const settings: AppSettings[] = [
     timezone: "Asia/Muscat",
     baseCurrency: "OMR",
     workingDays: [0, 1, 2, 3, 4],
-    standardDailyHours: 8,
-    standardWeeklyHours: 40,
+    standardDailyHours: STANDARD_WORKDAY_HOURS,
+    standardWeeklyHours: STANDARD_WORKWEEK_HOURS,
     probationDurationMonths: 3,
     leaveYearStart: "01-01",
     leaveIncludesWeekends: true,
@@ -341,7 +342,7 @@ const settings: AppSettings[] = [
 const attendancePolicies: AttendancePolicy[] = [
   {
     ...base("attendance-policy-primary"),
-    standardDailyHours: 8,
+    standardDailyHours: STANDARD_WORKDAY_HOURS,
     expectedClockIn: "09:00",
     expectedClockOut: "18:00",
     defaultBreakMinutes: 60,

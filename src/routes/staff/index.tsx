@@ -28,6 +28,11 @@ import { employeeSearch } from "@/components/employees/employee-filter";
 import { RequestTrackerSummary } from "@/components/dashboards/request-tracker-summary";
 import { DashboardActionQueue } from "@/components/dashboards/dashboard-action-queue";
 import { WeeklyAttendanceOverview } from "@/components/dashboards/weekly-attendance-overview";
+import {
+  AttendanceLeaderboard,
+  PersonalWeeklyAward,
+} from "@/components/dashboards/weekly-recognition";
+import { DashboardPublicHolidays } from "@/components/dashboards/dashboard-public-holidays";
 
 const quickActionArt: Record<string, { background: string; ring: string; accent: string }> = {
   "bg-primary/10 text-primary": {
@@ -319,6 +324,7 @@ function Dashboard() {
             <h1 className="text-3xl font-semibold tracking-tight sm:text-4xl">
               Welcome, {displayName.split(" ")[0]}.
             </h1>
+            {currentEmployee && <PersonalWeeklyAward />}
             <Badge variant="outline" className="rounded-full bg-card px-3 py-1 text-xs">
               {activeRole}
             </Badge>
@@ -398,6 +404,8 @@ function Dashboard() {
       {["Employee", "IT", "Travel Admin"].includes(activeRole) && currentEmployee && (
         <WeeklyAttendanceOverview employeeId={currentEmployee.id} />
       )}
+      {currentEmployee && <AttendanceLeaderboard />}
+      <DashboardPublicHolidays />
       <DashboardActionQueue />
       <RequestTrackerSummary />
       {quickAccess}

@@ -175,6 +175,22 @@ test("timesheets fill leave and half days without converting them into work or d
   );
 });
 
+test("HR-configured public holiday credits nine hours without changing the eight-hour workday", () => {
+  const result = timesheetAbsences({
+    dates: ["2026-11-25", "2026-11-26"],
+    workingDays: [0, 1, 2, 3, 4],
+    dailyHours: 8,
+    holidays: new Set(["2026-11-25", "2026-11-26"]),
+    holidayCredits: new Map([
+      ["2026-11-25", 9],
+      ["2026-11-26", 9],
+    ]),
+    leave: [],
+  });
+  assert.equal(result.expectedWorkHours, 0);
+  assert.equal(result.entries.find((entry) => entry.isHoliday)?.total, 18);
+});
+
 test("historical leave keeps each recorded type and half-day while remote work stays separate", () => {
   const result = timesheetAbsences({
     dates: ["2026-10-18", "2026-10-19", "2026-10-20", "2026-10-21"],

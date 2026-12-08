@@ -249,6 +249,9 @@ export async function listRecruitmentReadSnapshot(
       ...base(row),
       firstName: row.firstName,
       lastName: row.lastName,
+      ...(row.firstViewedAt || (row.cvFileId && firstCvOpenByFileId.has(row.cvFileId))
+        ? { firstViewedAt: row.firstViewedAt ?? firstCvOpenByFileId.get(row.cvFileId!)!.occurredAt }
+        : {}),
       email: row.email,
       phone: row.phone,
       ...(row.nationality ? { nationality: row.nationality } : {}),
@@ -307,6 +310,7 @@ export async function listRecruitmentReadSnapshot(
       vacancyId: row.vacancyId,
       status: row.status,
       cvFileId: row.cvFileId,
+      ...(row.shortlistFolderId ? { shortlistFolderId: row.shortlistFolderId } : {}),
       ...(firstCvOpenByFileId.has(row.cvFileId)
         ? {
             firstCvOpenedAt: firstCvOpenByFileId.get(row.cvFileId)!.occurredAt,

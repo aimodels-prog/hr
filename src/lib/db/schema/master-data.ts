@@ -8,6 +8,7 @@ import {
   index,
   integer,
   jsonb,
+  numeric,
   pgTable,
   text,
   time,
@@ -168,6 +169,7 @@ export const publicHolidays = pgTable(
   {
     ...masterColumns,
     holidayDate: date("holiday_date", { mode: "string" }).notNull(),
+    creditedHours: numeric("credited_hours", { precision: 5, scale: 2 }),
     locationId: uuid("location_id").references(() => locations.id, {
       onDelete: "restrict",
       onUpdate: "cascade",

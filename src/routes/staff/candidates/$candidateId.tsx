@@ -70,6 +70,7 @@ import {
   setCandidateCvSuitabilityFn,
   unselectCandidateForInterviewFn,
   unshortlistCandidateApplicationFn,
+  markCandidateViewedFn,
 } from "@/lib/server-functions/candidate.server";
 import { readCandidateReviewQueue } from "@/lib/recruitment/candidate-review-queue";
 import { VacancyService } from "@/lib/data/vacancy-service";
@@ -193,8 +194,14 @@ function ProfileList({ label, values }: { label: string; values?: string[] | und
 }
 
 export const Route = createFileRoute("/staff/candidates/$candidateId")({
-  validateSearch: (search: Record<string, unknown>): { fromVacancy?: string; contact?: "1" } => ({
+  validateSearch: (
+    search: Record<string, unknown>,
+  ): { fromVacancy?: string; fromFolder?: string; contact?: "1" } => ({
     ...(typeof search["fromVacancy"] === "string" ? { fromVacancy: search["fromVacancy"] } : {}),
+    ...(typeof search["fromFolder"] === "string" &&
+    z.string().uuid().safeParse(search["fromFolder"]).success
+      ? { fromFolder: search["fromFolder"] }
+      : {}),
     ...(search["contact"] === "1" ? { contact: "1" as const } : {}),
   }),
   loader: ({ params }) => ({ candidateId: params.candidateId }),
@@ -205,7 +212,7 @@ type DetailedCandidate = ReturnType<CandidateService["getDetailedCandidates"]>[n
 
 function CandidateProfileWrapper() {
   const { candidateId } = Route.useLoaderData();
-  const { fromVacancy, contact } = Route.useSearch();
+  const { fromVacancy, fromFolder, contact } = Route.useSearch();
   const currentUser = useCurrentUser();
   const [candidateService] = useState(() => new CandidateService());
   const [candidate, setCandidate] = useState<DetailedCandidate | null>(null);
@@ -243,6 +250,27 @@ function CandidateProfileWrapper() {
           .getDetailedCandidates(actorContext)
           .find((item) => item.id === candidateId);
         setCandidate(match ?? null);
+        if (
+          match &&
+          !match.firstViewedAt &&
+          (actorContext.actor.activeRole === "HR" ||
+            actorContext.actor.activeRole === "Super Admin")
+        ) {
+          void markCandidateViewedFn({
+            data: {
+              actor: {
+                actorId: actorContext.actor.userId,
+                ...(actorContext.actor.workspaceEmail
+                  ? { actorEmail: actorContext.actor.workspaceEmail }
+                  : {}),
+                activeRole: actorContext.actor.activeRole,
+              },
+              candidateId: match.id,
+            },
+          }).catch(() => {
+            /* Opening the profile should not depend on view tracking. */
+          });
+        }
       } catch (error) {
         if (!cancelled) {
           setCandidate(null);
@@ -269,6 +297,7 @@ function CandidateProfileWrapper() {
         <CandidateProfile
           candidate={candidate}
           fromVacancy={fromVacancy}
+          fromFolder={fromFolder}
           startContact={contact === "1"}
           onRefresh={() => setReloadToken((value) => value + 1)}
         />
@@ -283,7 +312,13 @@ function CandidateProfileWrapper() {
             </CardHeader>
             <CardFooter>
               <Button asChild variant="outline">
-                <Link to="/staff/candidates">Back to Candidate Pool</Link>
+                {fromFolder ? (
+                  <Link to="/staff/shortlist-folders" search={{ folder: fromFolder }}>
+                    Back to folder
+                  </Link>
+                ) : (
+                  <Link to="/staff/candidates">Back to Candidate Pool</Link>
+                )}
               </Button>
             </CardFooter>
           </Card>
@@ -296,11 +331,13 @@ function CandidateProfileWrapper() {
 function CandidateProfile({
   candidate,
   fromVacancy,
+  fromFolder,
   startContact,
   onRefresh,
 }: {
   candidate: DetailedCandidate;
   fromVacancy?: string | undefined;
+  fromFolder?: string | undefined;
   startContact: boolean;
   onRefresh: () => void;
 }) {
@@ -821,12 +858,20 @@ function CandidateProfile({
               </Button>
             </>
           )}
-          {!fromVacancy && (
-            <Button asChild variant="ghost" size="icon">
-              <Link to="/staff/candidates" aria-label="Back to Candidate Pool">
-                <ArrowLeft className="h-4 w-4" />
+          {fromFolder ? (
+            <Button asChild variant="outline" size="sm">
+              <Link to="/staff/shortlist-folders" search={{ folder: fromFolder }}>
+                <ArrowLeft aria-hidden="true" className="size-4" /> Back to folder
               </Link>
             </Button>
+          ) : (
+            !fromVacancy && (
+              <Button asChild variant="ghost" size="icon">
+                <Link to="/staff/candidates" aria-label="Back to Candidate Pool">
+                  <ArrowLeft className="h-4 w-4" />
+                </Link>
+              </Button>
+            )
           )}
         </div>
       </div>

@@ -68,6 +68,8 @@ import { DocumentService } from "@/lib/data/document-service";
 import { EmployeeService } from "@/lib/data/employee-service";
 import { verifiedProfileIdentitySchema } from "@/lib/data/profile-edit-policy";
 import { StatusBadge } from "@/components/ui/status-badge";
+import { useQueryClient } from "@tanstack/react-query";
+import { fileOwnPendingHrDocumentsFn } from "@/lib/server-functions/core-hr-lifecycle.server";
 
 const MAX_FILE_SIZE = 10 * 1024 * 1024;
 const ALLOWED_FILE_TYPES = new Set(["application/pdf", "image/jpeg", "image/png"]);
@@ -120,6 +122,8 @@ export function DocumentsTab({
   onChanged?: () => void;
 }) {
   const currentUser = useCurrentUser();
+  const queryClient = useQueryClient();
+  const [filingOlder, setFilingOlder] = useState(false);
   const documentService = useMemo(() => new DocumentService(), []);
   const [requirements, setRequirements] = useState<DocumentRequirement[]>([]);
   const [requirementId, setRequirementId] = useState("other");
@@ -212,12 +216,53 @@ export function DocumentsTab({
 
   const isHrOrAdmin = currentUser?.activeRole === "HR";
   const isSelf = currentUser?.employeeId === employeeId;
+  const canFileOlder =
+    isSelf &&
+    isHrOrAdmin &&
+    allDocs.some(
+      (doc) =>
+        doc.status === "Pending Verification" &&
+        !doc.dependantId &&
+        !doc.replacesDocumentId &&
+        !doc.replacedById,
+    );
+  const fileOlder = async () => {
+    if (filingOlder) return;
+    setFilingOlder(true);
+    try {
+      const count = await fileOwnPendingHrDocumentsFn({
+        data: {
+          actor: {
+            actorId: currentUser.id,
+            activeRole: currentUser.activeRole,
+            actorEmail: currentUser.workspaceEmail,
+          },
+        },
+      });
+      await documentService.hydrateCompatibilityCache(currentUser.getActorContext());
+      setRefresh((value) => value + 1);
+      onChanged?.();
+      await Promise.all(
+        ["request-detail", "request-tracker", "approval-inbox"].map((key) =>
+          queryClient.invalidateQueries({ queryKey: [key] }),
+        ),
+      );
+      toast.success(
+        count ? `${count} earlier upload(s) marked On file.` : "No eligible self-uploads found.",
+      );
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "The uploads could not be filed.");
+    } finally {
+      setFilingOlder(false);
+    }
+  };
 
   // Compute status on the fly (Expiring within 30 days, Expired)
   const computeStatus = (doc: EmployeeDocument) => {
     if (
       doc.status === "Replaced" ||
       doc.status === "Rejected" ||
+      doc.status === "On file" ||
       doc.status === "Pending Verification"
     )
       return doc.status;
@@ -252,7 +297,7 @@ export function DocumentsTab({
           (d) =>
             (d.requirementId === r.id ||
               (!d.requirementId && d.type === r.type && r.id === r.type)) &&
-            ["Valid", "Pending Verification", "Expiring"].includes(d.computedStatus),
+            ["Valid", "On file", "Pending Verification", "Expiring"].includes(d.computedStatus),
         ),
     );
 
@@ -682,6 +727,11 @@ export function DocumentsTab({
           <a className="text-sm text-primary underline" href="/staff/company-library">
             Insurance benefits
           </a>
+        )}
+        {canFileOlder && (
+          <Button variant="outline" disabled={filingOlder} onClick={() => void fileOlder()}>
+            {filingOlder ? "Filing…" : "File my earlier uploads"}
+          </Button>
         )}
         {(isSelf || isHrOrAdmin) && (
           <Dialog

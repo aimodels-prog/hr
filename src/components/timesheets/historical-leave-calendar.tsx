@@ -1,11 +1,15 @@
 import { useMemo, useState } from "react";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { LeaveCalendarLabel, LeaveCalendarLegend } from "@/components/leave/leave-calendar-labels";
 import {
   historicalLeaveMonths,
   type HistoricalLeaveDay,
 } from "@/lib/data/historical-leave-calendar";
 import type { LeaveRequest } from "@/lib/data/leave-types";
 import type { TimesheetPeriod } from "@/lib/data/timesheet-types";
+import { usePublicHolidays } from "@/components/attendance/use-public-holidays";
+import { useCurrentUser } from "@/lib/auth";
+import { publicHolidayOn } from "@/lib/data/public-holiday-calendar";
 
 const WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 
@@ -21,26 +25,30 @@ function monthLabel(month: string): string {
   }).format(utcDate(`${month}-01`));
 }
 
-function DayLabels({ day, weekend }: { day: HistoricalLeaveDay; weekend: boolean }) {
-  if (day.coveredByTimesheet) {
-    return <span className="text-xs text-muted-foreground">In timesheet</span>;
-  }
+function DayLabels({
+  day,
+  weekend,
+  holiday,
+}: {
+  day: HistoricalLeaveDay;
+  weekend: boolean;
+  holiday?: string | undefined;
+}) {
   return (
     <>
+      {weekend && <LeaveCalendarLabel category="Weekend" />}
+      {holiday && <LeaveCalendarLabel category="Holiday" label={`Public holiday · ${holiday}`} />}
       {day.events.map((event) => (
-        <span
-          key={`${event.kind}-${event.label}-${event.halfDay}`}
-          className={`inline-flex max-w-full rounded-md px-1.5 py-0.5 text-[11px] font-medium leading-snug whitespace-normal break-words ${
-            event.kind === "Remote Work"
-              ? "bg-teal-100 text-teal-900 dark:bg-teal-950 dark:text-teal-200"
-              : "bg-blue-100 text-blue-900 dark:bg-blue-950 dark:text-blue-200"
-          }`}
-        >
-          {event.label}
-          {event.halfDay ? " - half day" : ""}
-        </span>
+        <LeaveCalendarLabel
+          key={`${event.category}-${event.label}-${event.halfDay}`}
+          category={event.category}
+          label={event.label}
+          halfDay={event.halfDay}
+        />
       ))}
-      {weekend && <span className="text-xs text-muted-foreground">Weekend</span>}
+      {day.coveredByTimesheet && (
+        <span className="text-xs text-muted-foreground">In timesheet</span>
+      )}
     </>
   );
 }
@@ -56,6 +64,8 @@ export function HistoricalLeaveCalendar({
   workingDays: readonly number[];
   asOfDate: string;
 }) {
+  const currentUser = useCurrentUser();
+  const { data: holidayCalendar = [] } = usePublicHolidays();
   const months = useMemo(
     () => historicalLeaveMonths({ leaveRequests, periods, asOfDate }),
     [leaveRequests, periods, asOfDate],
@@ -108,6 +118,9 @@ export function HistoricalLeaveCalendar({
             Credited hours: <strong className="font-medium text-foreground">Not calculated</strong>
           </span>
         </div>
+        <LeaveCalendarLegend
+          categories={selected.days.flatMap((day) => day.events.map((event) => event.category))}
+        />
         <div className="hidden sm:block">
           <div className="grid grid-cols-7 gap-1 text-center text-xs font-medium text-muted-foreground">
             {WEEKDAYS.map((weekday) => (
@@ -122,15 +135,21 @@ export function HistoricalLeaveCalendar({
             ))}
             {selected.days.map((day) => {
               const weekend = !workingDays.includes(utcDate(day.date).getUTCDay());
+              const holiday = publicHolidayOn(
+                holidayCalendar,
+                day.date,
+                currentUser.currentEmployee?.location,
+              )?.name;
               return (
                 <div
                   key={day.date}
                   className={`min-h-20 space-y-1 rounded-lg border p-2 ${weekend ? "bg-muted/40" : "bg-card"}`}
-                  aria-label={`${day.date}: ${day.coveredByTimesheet ? "In timesheet" : day.events.map((event) => event.label).join(", ") || (weekend ? "Weekend" : "No leave recorded")}`}
                 >
-                  <span className="block text-xs font-semibold">{Number(day.date.slice(-2))}</span>
+                  <time dateTime={day.date} className="block text-xs font-semibold">
+                    {Number(day.date.slice(-2))}
+                  </time>
                   <div className="flex flex-col items-start gap-1">
-                    <DayLabels day={day} weekend={weekend} />
+                    <DayLabels day={day} weekend={weekend} holiday={holiday} />
                   </div>
                 </div>
               );
@@ -146,11 +165,21 @@ export function HistoricalLeaveCalendar({
                 key={day.date}
                 className={`flex min-h-12 items-start justify-between gap-3 px-3 py-2 ${weekend ? "bg-muted/40" : ""}`}
               >
-                <span className="shrink-0 text-sm font-medium">
+                <time dateTime={day.date} className="shrink-0 text-sm font-medium">
                   {WEEKDAYS[(weekday + 6) % 7]} {Number(day.date.slice(-2))}
-                </span>
+                </time>
                 <div className="flex flex-wrap justify-end gap-1">
-                  <DayLabels day={day} weekend={weekend} />
+                  <DayLabels
+                    day={day}
+                    weekend={weekend}
+                    holiday={
+                      publicHolidayOn(
+                        holidayCalendar,
+                        day.date,
+                        currentUser.currentEmployee?.location,
+                      )?.name
+                    }
+                  />
                 </div>
               </div>
             );

@@ -21,6 +21,11 @@ dist-ssr
 Candidates 2025.xlsx
 test-leave.ts
 artifacts/
+/work/
+/output/
+/careers-form-mobile-preview.png
+/careers-form-preview.png
+/careers-live-after-deploy.png
 
 # Local browser-test output
 test-results/
@@ -30,6 +35,7 @@ playwright-report/
 # Local deployment image archives
 via-hr-*.tar
 via-hr-*.tar.gz
+/via-release-*.tar
 
 # Wrangler / Cloudflare
 .wrangler/

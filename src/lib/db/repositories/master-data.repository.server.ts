@@ -28,9 +28,11 @@ export interface MasterRecordDTO {
   name: string;
   code?: string;
   description?: string;
+  departmentId?: string;
   isActive: boolean;
   orderIndex: number;
   date?: string;
+  creditedHours?: number;
   latitude?: number;
   longitude?: number;
   radiusMeters?: number;
@@ -86,9 +88,11 @@ function mapMasterRecordToDTO(record: any): MasterRecordDTO {
     name: record.name,
     code: record.code ?? undefined,
     description: record.description ?? undefined,
+    ...(record.departmentId ? { departmentId: record.departmentId } : {}),
     isActive: Boolean(record.isActive),
     orderIndex: Number(record.orderIndex ?? 0),
     date: record.holidayDate ?? record.date ?? undefined,
+    ...(record.creditedHours == null ? {} : { creditedHours: Number(record.creditedHours) }),
     latitude: record.latitude ?? undefined,
     longitude: record.longitude ?? undefined,
     radiusMeters: record.radiusMeters ?? undefined,
@@ -184,9 +188,11 @@ export async function createCollectionRecord(
     name: string;
     code?: string | undefined;
     description?: string | undefined;
+    departmentId?: string | undefined;
     isActive?: boolean | undefined;
     orderIndex?: number | undefined;
     date?: string | undefined;
+    creditedHours?: number | undefined;
     latitude?: number | undefined;
     longitude?: number | undefined;
     radiusMeters?: number | undefined;
@@ -204,6 +210,20 @@ export async function createCollectionRecord(
   const table = TABLE_MAP[collection];
 
   return db.transaction(async (tx) => {
+    if (collection === "positions" && input.departmentId) {
+      const [department] = await tx
+        .select({ id: schema.departments.id })
+        .from(schema.departments)
+        .where(
+          and(
+            eq(schema.departments.organisationId, orgId),
+            eq(schema.departments.id, input.departmentId),
+            eq(schema.departments.isActive, true),
+            isNull(schema.departments.archivedAt),
+          ),
+        );
+      if (!department) throw new Error("Choose an active department for this position.");
+    }
     const [record] = await tx
       .insert(table)
       .values({
@@ -212,7 +232,11 @@ export async function createCollectionRecord(
         description: input.description,
         isActive: input.isActive ?? true,
         orderIndex: input.orderIndex ?? 0,
+        ...(collection === "positions" ? { departmentId: input.departmentId } : {}),
         ...(collection === "publicHolidays" && input.date ? { holidayDate: input.date } : {}),
+        ...(collection === "publicHolidays" && input.creditedHours !== undefined
+          ? { creditedHours: String(input.creditedHours) }
+          : {}),
         ...(collection === "locations"
           ? {
               latitude: input.latitude,
@@ -272,6 +296,7 @@ export async function updateCollectionRecord(
     isActive?: boolean | undefined;
     orderIndex?: number | undefined;
     date?: string | undefined;
+    creditedHours?: number | undefined;
     latitude?: number | undefined;
     longitude?: number | undefined;
     radiusMeters?: number | undefined;
@@ -306,6 +331,9 @@ export async function updateCollectionRecord(
         ...(changes.isActive !== undefined ? { isActive: changes.isActive } : {}),
         ...(changes.orderIndex !== undefined ? { orderIndex: changes.orderIndex } : {}),
         ...(collection === "publicHolidays" && date ? { holidayDate: date } : {}),
+        ...(collection === "publicHolidays" && changes.creditedHours !== undefined
+          ? { creditedHours: String(changes.creditedHours) }
+          : {}),
         ...(collection === "locations"
           ? {
               ...(changes.latitude !== undefined ? { latitude: changes.latitude } : {}),

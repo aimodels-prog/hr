@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { Link } from "@tanstack/react-router";
+import { Link, type LinkOptions } from "@tanstack/react-router";
 import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { ArrowUpRight, CheckCircle2, Info, type LucideIcon } from "lucide-react";
@@ -86,6 +86,7 @@ export type PulseMetric = {
   label: string;
   value: string;
   onClick?: () => void;
+  link?: Pick<LinkOptions, "to" | "params" | "search" | "hash">;
   deltaDirection?: "up" | "down" | "flat";
   deltaText?: string;
   note?: string;
@@ -149,7 +150,7 @@ export function PulseStrip({
           <>
             <div className="flex items-center justify-between gap-1">
               <p className="text-xs font-medium text-muted-foreground">{metric.label}</p>
-              {!metric.onClick && compact && metric.note ? (
+              {!metric.onClick && !metric.link && compact && metric.note ? (
                 <DashboardInfo label={`About ${metric.label}`}>{metric.note}</DashboardInfo>
               ) : null}
             </div>
@@ -179,6 +180,34 @@ export function PulseStrip({
             )}
           </>
         );
+        if (metric.link) {
+          return (
+            <div
+              key={metric.label}
+              className={cn(
+                "via-metric-card group relative isolate rounded-xl border border-border/70 bg-card p-5 text-left transition-[border-color,box-shadow] hover:border-primary hover:shadow-md has-[a:focus-visible]:ring-2 has-[a:focus-visible]:ring-primary sm:p-6",
+                index % 2 === 0 ? "via-metric-card-blue" : "via-metric-card-green",
+              )}
+            >
+              <div className={compact && metric.note ? "pr-8" : undefined}>{content}</div>
+              <Link
+                {...metric.link}
+                className="absolute inset-0 rounded-xl focus-visible:outline-none"
+                aria-label={`View ${metric.label.toLowerCase()}: ${metric.value}`}
+              >
+                <ArrowUpRight
+                  className="absolute bottom-4 right-5 size-4 text-primary sm:right-6"
+                  aria-hidden="true"
+                />
+              </Link>
+              {compact && metric.note && (
+                <div className="absolute right-4 top-3 sm:right-5 sm:top-4">
+                  <DashboardInfo label={`About ${metric.label}`}>{metric.note}</DashboardInfo>
+                </div>
+              )}
+            </div>
+          );
+        }
         return metric.onClick ? (
           <button
             key={index}

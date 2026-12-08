@@ -1,9 +1,19 @@
 import { expect, test, type Page } from "@playwright/test";
+import { randomUUID } from "node:crypto";
 import { SignJWT } from "jose";
 import postgres from "postgres";
 import { textPdf } from "./pdf-fixture";
 import { configureAttendanceFixture } from "./attendance-fixture";
 import { selectApplicationLocation } from "./fixtures/application-location";
+import {
+  formatRecognitionDuration,
+  leaderboardDisplayName,
+  leaderboardWindow,
+  recognitionWindows,
+  RECOGNITION_MS_PER_MINUTE,
+  shiftRecognitionDate,
+} from "../../src/lib/data/weekly-recognition";
+import { siteVisitLocalNow } from "../../src/lib/data/site-visit";
 
 test.beforeAll(configureAttendanceFixture);
 
@@ -334,7 +344,10 @@ test("production release smoke keeps employee dashboard concise on desktop and p
   await expect(
     page.getByTestId("primary-dashboard-charts").locator(":scope > section"),
   ).toHaveCount(2);
-  await expect(page.getByTestId("weekly-goal-card")).toBeVisible();
+  const weeklyGoal = page.getByTestId("weekly-goal-card");
+  await expect(weeklyGoal).toBeVisible();
+  await expect(weeklyGoal.getByText("of your 45h goal", { exact: true })).toBeVisible();
+  await expect(weeklyGoal.getByRole("progressbar")).toHaveAttribute("aria-valuemax", "45");
   const sectionAfterWelcome = await page
     .locator(".via-dashboard-hero")
     .evaluate((element) => element.nextElementSibling?.getAttribute("data-testid"));
@@ -351,6 +364,215 @@ test("production release smoke keeps employee dashboard concise on desktop and p
     true,
   );
   await page.screenshot({ path: test.info().outputPath("employee-mobile.png"), fullPage: true });
+});
+
+test("attendance leaderboard counts office and visits, hides away staff, and respects visibility controls", async ({
+  page,
+}) => {
+  const databaseUrl = process.env["VIA_HR_TEST_DATABASE_URL"];
+  test.skip(
+    !portalSecret || process.env["PORTAL_SSO_ENABLED"] !== "true" || !databaseUrl,
+    "Requires isolated database and Portal SSO fixtures",
+  );
+  expect(new URL(databaseUrl!).pathname).toMatch(/test|scratch/);
+  const sql = postgres(databaseUrl!, { max: 1 });
+  const createdRows: string[] = [];
+  const visitIds: string[] = [];
+  const officeExceptionId = randomUUID();
+  const leaveId = randomUUID();
+  const travelId = randomUUID();
+  let organisationId: string | undefined;
+  let previousVisibility: unknown;
+  let previousWeekStart: number | null = null;
+  let timesheetSettingsId: string | undefined;
+  try {
+    const [settings] =
+      await sql`SELECT s.organisation_id, s.timezone, t.weekly_period_start_day AS week_start,
+        s.additional_settings->'attendanceLeaderboard' AS visibility
+      FROM app_settings s LEFT JOIN timesheet_settings t USING (organisation_id)
+      JOIN employees e ON e.organisation_id=s.organisation_id
+      WHERE e.work_email='omar.rahman@via-int.com'`;
+    organisationId = settings!.organisation_id;
+    previousVisibility = settings!.visibility;
+    previousWeekStart = settings!.week_start;
+    await sql`UPDATE app_settings SET additional_settings=additional_settings-'attendanceLeaderboard' WHERE organisation_id=${organisationId!}`;
+    const today = siteVisitLocalNow(settings!.timezone).date;
+    // Keep the personal-award fixture independent of the fixed team workweek.
+    const fixtureWeekStart = new Date(`${shiftRecognitionDate(today, 1)}T12:00:00Z`).getUTCDay();
+    const { last } = recognitionWindows(today, fixtureWeekStart);
+    const current = leaderboardWindow(today, "week");
+    const currentDates = Array.from({ length: 5 }, (_, i) =>
+      shiftRecognitionDate(current.start, i),
+    ).filter((date) => date < today);
+    const priorMonthEnd = shiftRecognitionDate(`${today.slice(0, 7)}-01`, -1);
+    const priorMonth = priorMonthEnd.slice(0, 7);
+    const historicalFixtureDate = `${priorMonth}-01`;
+    const fixturePeople =
+      await sql`SELECT e.id, e.legal_name, e.preferred_name, e.work_email, u.id AS user_id, l.timezone
+      FROM employees e JOIN users u ON u.organisation_id=e.organisation_id AND u.employee_id=e.id
+      JOIN locations l ON l.organisation_id=e.organisation_id AND l.id=e.location_id
+      WHERE e.organisation_id=${settings!.organisation_id}
+        AND e.work_email IN ('omar.rahman@via-int.com','layla.harthy@via-int.com','mariam.said@via-int.com','aisha.habsi@via-int.com','tariq.zadjali@via-int.com','yusuf.balushi@via-int.com')`;
+    const omar = fixturePeople.find((item) => item.work_email === "omar.rahman@via-int.com")!;
+    const layla = fixturePeople.find((item) => item.work_email === "layla.harthy@via-int.com")!;
+    const remote = fixturePeople.find((item) => item.work_email === "mariam.said@via-int.com")!;
+    const onLeave = fixturePeople.find((item) => item.work_email === "aisha.habsi@via-int.com")!;
+    const travelling = fixturePeople.find(
+      (item) => item.work_email === "tariq.zadjali@via-int.com",
+    )!;
+    const visitOnly = fixturePeople.find(
+      (item) => item.work_email === "yusuf.balushi@via-int.com",
+    )!;
+    const [timesheetSettings] = await sql`INSERT INTO timesheet_settings
+      (organisation_id,weekly_period_start_day,standard_daily_hours,submission_deadline_days,overtime_threshold_weekly,payroll_lock_behaviour,attendance_variance_tolerance_hours,created_by,updated_by)
+      VALUES (${organisationId!},${fixtureWeekStart},8,5,40,'Manual by HR',0.5,${omar.user_id},${omar.user_id})
+      ON CONFLICT (organisation_id) DO UPDATE SET weekly_period_start_day=excluded.weekly_period_start_day
+      RETURNING id`;
+    timesheetSettingsId = timesheetSettings!.id;
+    for (const [person, clockOut] of [
+      [omar, "17:20"],
+      [layla, "16:20"],
+      [remote, "19:00"],
+      [onLeave, "19:00"],
+      [travelling, "19:00"],
+    ] as const) {
+      const dates = new Set(currentDates);
+      if (person === omar || person === layla) {
+        for (let i = 0; i < 5; i++) dates.add(shiftRecognitionDate(last.start, i));
+        dates.add(historicalFixtureDate);
+      }
+      for (const date of dates) {
+        const id = randomUUID();
+        await sql`INSERT INTO attendance_records
+          (id,organisation_id,employee_id,date,clock_in_at,clock_out_at,source,status,work_mode,created_by,updated_by)
+          VALUES (${id},${settings!.organisation_id},${person.id},${date},
+            ${`${date}T08:00:00Z`},${`${date}T${clockOut}:00Z`},'Manual Entry','Corrected','Office',
+            ${person.user_id},${person.user_id})`;
+        createdRows.push(id);
+      }
+    }
+    const [annual] =
+      await sql`SELECT id FROM leave_policies WHERE organisation_id=${organisationId!} ORDER BY id LIMIT 1`;
+    await sql`INSERT INTO leave_requests (id,organisation_id,employee_id,policy_id,start_date,end_date,working_days_requested,reason,status,policy_snapshot,created_by,updated_by)
+      VALUES (${leaveId},${organisationId!},${onLeave.id},${annual!.id},${current.start},${today},1,'Private leave fixture','Approved','{}',${onLeave.user_id},${onLeave.user_id})`;
+    await sql`INSERT INTO travel_requests (id,organisation_id,employee_id,purpose,destination,start_date,end_date,total_estimate,currency,status,created_by,updated_by)
+      VALUES (${travelId},${organisationId!},${travelling.id},'Private travel fixture','Private destination',${current.start},${today},0,'OMR','Pending Super Admin Closure',${travelling.user_id},${travelling.user_id})`;
+    await sql`INSERT INTO office_exceptions (id,organisation_id,title,kind,start_date,end_date,employee_ids,scope_label,daily_hours,count_as_worked,created_by,updated_by)
+      VALUES (${officeExceptionId},${organisationId!},'Private remote fixture','Approved remote work',${current.start},${today},ARRAY[${remote.id}::uuid],'Synthetic test',9,true,${remote.user_id},${remote.user_id})`;
+    for (const [person, date, start, end] of [
+      [omar, current.start, "09:00", "10:00"],
+      [omar, shiftRecognitionDate(current.start, 5), "10:00", "11:00"],
+      ...Array.from(
+        { length: 4 },
+        (_, i) => [visitOnly, shiftRecognitionDate(current.start, i), "04:00", "16:00"] as const,
+      ),
+    ] as const) {
+      const visitZone = person.timezone || settings!.timezone;
+      const visitId = randomUUID();
+      await sql`INSERT INTO site_visit_requests
+        (id,organisation_id,employee_id,date,start_time,end_time,origin,destination,purpose,status,requested_at,created_by,updated_by)
+        VALUES (${visitId},${organisationId!},${person.id},${date},
+          ${siteVisitLocalNow(visitZone, new Date(`${date}T${start}:00Z`)).time},
+          ${siteVisitLocalNow(visitZone, new Date(`${date}T${end}:00Z`)).time},
+          'Home','Synthetic site','Quick visit fixture','Approved',now(),${person.user_id},${person.user_id})`;
+      visitIds.push(visitId);
+    }
+    await signInAs(page, "rana.nair@via-int.com", "Rana Nair", "/staff");
+    await expect(page.getByText("Attendance leaderboard is off")).toBeVisible();
+    await page.getByRole("button", { name: "Leaderboard settings" }).click();
+    let dialog = page.getByRole("dialog", { name: "Leaderboard settings" });
+    await dialog.getByRole("checkbox", { name: "Show leaderboard and weekly awards" }).check();
+    await dialog.getByRole("button", { name: "Save visibility" }).click();
+    const board = page.getByTestId("attendance-leaderboard");
+    await expect(board.getByRole("button", { name: "This week" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    const leader = board.getByRole("region", { name: "Weekly leader" });
+    const fullDays = (minutes: number) =>
+      formatRecognitionDuration(currentDates.length * minutes * RECOGNITION_MS_PER_MINUTE);
+    if (currentDates.length > 0) {
+      await expect(
+        leader.getByRole("link", {
+          name: `View attendance for ${omar.preferred_name || omar.legal_name}`,
+        }),
+      ).toHaveAttribute("href", /#attendance$/);
+      // The office-overlapping Quick Visit counts once; a Friday visit is outside this week.
+      await expect(leader).toContainText(fullDays(560));
+      await expect(board.getByRole("list", { name: "Next positions" })).toContainText(
+        fullDays(500),
+      );
+    }
+    for (const person of [remote, onLeave, travelling, visitOnly])
+      await expect(
+        board.getByRole("link", {
+          name: `View attendance for ${person.preferred_name || person.legal_name}`,
+        }),
+      ).toHaveCount(0);
+    await signInAs(page, omar.work_email, omar.legal_name, "/staff");
+    await expect(page.getByTestId("personal-weekly-award")).toContainText("45h milestone");
+    await expect(page.getByTestId("personal-weekly-award")).toContainText("46h 40m last week");
+    if (currentDates.length > 0) {
+      await expect(leader).toContainText(fullDays(560));
+      await expect(leader).toContainText(leaderboardDisplayName(omar.legal_name));
+    }
+    await expect(board.getByRole("link")).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Leaderboard settings" })).toHaveCount(0);
+    await board.getByRole("button", { name: "Month", exact: true }).click();
+    await expect(board.getByRole("button", { name: "Month", exact: true })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    await expect(board.getByLabel("Ranking month")).toHaveValue(today.slice(0, 7));
+    await expect(board.getByRole("button", { name: "Next month" })).toBeDisabled();
+    await board.getByRole("button", { name: "Previous month" }).click();
+    await expect(board.getByLabel("Ranking month")).toHaveValue(priorMonth);
+    await expect(board.getByText(/^You .*#\d+/)).toBeVisible();
+    await board.getByRole("button", { name: "Back to this month" }).click();
+    await expect(board.getByLabel("Ranking month")).toHaveValue(today.slice(0, 7));
+    await expect(board.getByRole("status")).toHaveCount(0);
+    await board.getByRole("button", { name: "Year" }).click();
+    await expect(board.getByText(/year to date/)).toBeVisible();
+    await signInAs(page, layla.work_email, layla.legal_name, "/staff");
+    await expect(page.getByTestId("personal-weekly-award")).toContainText("Over 40h");
+    await expect(page.getByTestId("personal-weekly-award")).toContainText("41h 39m last week");
+    await signInAs(page, "yusuf.balushi@via-int.com", "Yusuf Al Balushi", "/staff");
+    await page.getByRole("button", { name: "Leaderboard settings" }).click();
+    dialog = page.getByRole("dialog", { name: "Leaderboard settings" });
+    await dialog.getByRole("checkbox", { name: `Hide ${layla.legal_name}` }).check();
+    await dialog.getByRole("button", { name: "Save visibility" }).click();
+    await expect(dialog).toHaveCount(0);
+    await expect(
+      board.getByRole("link", {
+        name: `View attendance for ${layla.preferred_name || layla.legal_name}`,
+      }),
+    ).toHaveCount(0);
+    await page.getByRole("button", { name: "Leaderboard settings" }).click();
+    await dialog.getByRole("checkbox", { name: "Show leaderboard and weekly awards" }).uncheck();
+    await dialog.getByRole("button", { name: "Save visibility" }).click();
+    await expect(page.getByText("Attendance leaderboard is off")).toBeVisible();
+    await signInAs(page, omar.work_email, omar.legal_name, "/staff");
+    await expect(page.getByRole("heading", { name: /Welcome/ })).toBeVisible();
+    await expect(board).toHaveCount(0);
+  } finally {
+    if (visitIds.length) await sql`DELETE FROM site_visit_requests WHERE id IN ${sql(visitIds)}`;
+    if (createdRows.length)
+      await sql`DELETE FROM attendance_records WHERE id IN ${sql(createdRows)}`;
+    await sql`DELETE FROM office_exceptions WHERE id=${officeExceptionId}`;
+    await sql`DELETE FROM leave_requests WHERE id=${leaveId}`;
+    await sql`DELETE FROM travel_requests WHERE id=${travelId}`;
+    if (timesheetSettingsId && previousWeekStart !== null)
+      await sql`UPDATE timesheet_settings SET weekly_period_start_day=${previousWeekStart} WHERE id=${timesheetSettingsId}`;
+    else if (timesheetSettingsId)
+      await sql`DELETE FROM timesheet_settings WHERE id=${timesheetSettingsId}`;
+    if (organisationId) {
+      if (previousVisibility != null) {
+        await sql`UPDATE app_settings SET additional_settings=jsonb_set(additional_settings,'{attendanceLeaderboard}',${sql.json(previousVisibility as never)}) WHERE organisation_id=${organisationId}`;
+      } else
+        await sql`UPDATE app_settings SET additional_settings=additional_settings-'attendanceLeaderboard' WHERE organisation_id=${organisationId}`;
+    }
+    await sql.end();
+  }
 });
 
 test("production release smoke shows six charts for Super Admin on desktop and phone", async ({
@@ -532,4 +754,26 @@ test("production release smoke request centre loads HR tracking and personal app
   await expect(page.getByRole("link", { name: "All employee requests", exact: true })).toHaveCount(
     0,
   );
+});
+
+test("production release smoke finds a person from the header and opens their pending approvals", async ({
+  page,
+}) => {
+  test.skip(
+    !portalSecret || process.env["PORTAL_SSO_ENABLED"] !== "true",
+    "Requires isolated portal SSO configuration",
+  );
+  await signInAs(page, "rana.nair@via-int.com", "Rana Nair", "/staff");
+  await page.getByRole("button", { name: "Find staff", exact: true }).click();
+  const search = page.getByRole("dialog", { name: "Find a staff profile" });
+  await search.getByRole("combobox", { name: "Search staff" }).fill("Omar Rahman");
+  await search.getByRole("option", { name: /Omar Rahman/ }).click();
+  await expect(page.getByRole("heading", { name: "Omar Rahman", exact: true })).toBeVisible({
+    timeout: 30_000,
+  });
+  await page.getByRole("button", { name: "Pending approvals", exact: true }).click();
+  const approvals = page.getByRole("region", { name: "Pending staff approvals" });
+  await expect(approvals).toBeVisible();
+  await expect(approvals.getByRole("status")).toHaveCount(0, { timeout: 30_000 });
+  await expect(approvals.getByRole("alert")).toHaveCount(0);
 });

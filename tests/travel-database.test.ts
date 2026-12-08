@@ -258,7 +258,7 @@ test(
       assert.equal(financeBookingTask?.sourceId, requestId);
       assert.equal(
         financeBookingTask?.actionUrl,
-        `/staff/travel/${requestId}#booking-${booking.id}`,
+        `/staff/request-detail/Travel/${requestId}#booking-${booking.id}`,
       );
       const bookingNotices = await sql<{ link: { path: string } }[]>`
         SELECT link FROM notifications

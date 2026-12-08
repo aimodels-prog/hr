@@ -1,5 +1,6 @@
 import { SearchableSelect } from "@/components/ui/searchable-select";
-import { recordedWorkingHours } from "@/lib/data/recorded-hours";
+import { recordedAttendanceHours } from "@/lib/data/recorded-hours";
+import { isGreenWorkday } from "@/lib/data/working-hours";
 import { attendanceDayCredit } from "@/lib/data/attendance-day-credit";
 import { siteVisitNeedsHrReview, siteVisitsForReview } from "@/lib/data/site-visit-review";
 import { createFileRoute, Link, useLocation } from "@tanstack/react-router";
@@ -52,7 +53,9 @@ import type {
 import { EmployeeService } from "@/lib/data/employee-service";
 import type { ActorContext } from "@/lib/data/types";
 import { withRequestTimeout } from "@/lib/data/request-timeout";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { usePublicHolidays } from "@/components/attendance/use-public-holidays";
+import { publicHolidayOn } from "@/lib/data/public-holiday-calendar";
 import { listTimeAwayMonthFn } from "@/lib/server-functions/time-away.server";
 import { timeAwayMinutes } from "@/lib/data/time-away";
 import {
@@ -138,6 +141,7 @@ function AttendanceAdminRoute() {
 
 function AttendanceAdminContent() {
   const currentUser = useCurrentUser();
+  const queryClient = useQueryClient();
   const location = useLocation();
   const attendanceService = useMemo(() => new AttendanceService(), []);
   const employeeService = useMemo(() => new EmployeeService(), []);
@@ -147,6 +151,8 @@ function AttendanceAdminContent() {
   const navigate = Route.useNavigate();
   const today = organisationDate(new Date(), new SettingsService().getAppSettingsSync().timezone);
   const date = search.date ?? today;
+  const holidayCalendar = usePublicHolidays();
+  const selectedHolidays = (holidayCalendar.data ?? []).filter((holiday) => holiday.date === date);
   const statusFilter = search.status ?? "All";
   const setDate = (date: string) =>
     void navigate({ search: (previous) => ({ ...previous, date }), replace: true });
@@ -154,6 +160,9 @@ function AttendanceAdminContent() {
     void navigate({ search: (previous) => ({ ...previous, status }), replace: true });
   const [manualOpen, setManualOpen] = useState(false);
   const [editingRecordId, setEditingRecordId] = useState<string | null>(null);
+  const [editingRecordVersion, setEditingRecordVersion] = useState<number>();
+  const [manualReason, setManualReason] = useState("");
+  const [savingManualRecord, setSavingManualRecord] = useState(false);
   const [manualEmployeeId, setManualEmployeeId] = useState("");
   const [manualClockIn, setManualClockIn] = useState("09:00");
   const [manualClockOut, setManualClockOut] = useState("18:00");
@@ -512,12 +521,10 @@ function AttendanceAdminContent() {
         }, 0),
       );
       const dayCredit = attendanceDayCredit({
-        actualWorkHours: recordedWorkingHours(record),
+        actualWorkHours: recordedAttendanceHours(record),
         standardDailyHours: policy.standardDailyHours,
         clockIn: record?.clockIn,
         clockOut: record?.clockOut,
-        breakStart: policy.breakStart,
-        breakMinutes: record?.breakMinutes ?? policy.defaultBreakMinutes,
         approvedIntervals: [
           ...visitsForDay.map((visit) => ({ startTime: visit.startTime, endTime: visit.endTime })),
           ...awayForDay
@@ -620,6 +627,8 @@ function AttendanceAdminContent() {
     .filter((row) => row.timeAwayMinutesTotal || row.visitMinutesTotal);
 
   const saveManualRecord = async () => {
+    if (savingManualRecord) return;
+    setSavingManualRecord(true);
     try {
       const recordData: Parameters<AttendanceService["saveRecord"]>[0] = {
         employeeId: manualEmployeeId,
@@ -642,18 +651,28 @@ function AttendanceAdminContent() {
         recordData,
         {
           ...actorContext,
-          reason: editingRecordId
-            ? "HR corrected an attendance record"
-            : "HR manual attendance entry",
+          reason: editingRecordId ? manualReason.trim() : "Manual attendance entry",
         },
         editingRecordId ?? undefined,
+        editingRecordVersion,
       );
       setManualOpen(false);
       setEditingRecordId(null);
       setRevision((value) => value + 1);
       toast.success("Attendance record saved.");
+      if (editingRecordId && currentUser.activeRole === "Super Admin") {
+        for (const key of [
+          "request-detail",
+          "request-tracker",
+          "approval-inbox",
+          "approval-bulk-options",
+        ])
+          void queryClient.invalidateQueries({ queryKey: [key] });
+      }
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "Attendance record could not be saved.");
+    } finally {
+      setSavingManualRecord(false);
     }
   };
 
@@ -1064,6 +1083,15 @@ function AttendanceAdminContent() {
         </div>
 
         <TabsContent value="daily" className="space-y-4">
+          {selectedHolidays.length > 0 && (
+            <div className="rounded-xl border border-primary/20 bg-primary/5 px-4 py-3 text-sm">
+              <strong>Public holiday</strong>
+              {" · "}
+              {selectedHolidays
+                .map((item) => (item.location ? `${item.name} (${item.location})` : item.name))
+                .join(" · ")}
+            </div>
+          )}
           <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 xl:grid-cols-7">
             {[
               { label: "People in view", value: dayRows.length, filter: "All" },
@@ -1261,13 +1289,20 @@ function AttendanceAdminContent() {
                             {("officeExceptionLabel" in row && row.officeExceptionLabel) ||
                               row.status}
                           </Badge>
+                          {publicHolidayOn(selectedHolidays, date, row.employee.location) && (
+                            <span className="mt-1 block text-xs font-medium text-primary">
+                              Public holiday
+                            </span>
+                          )}
                         </TableCell>
                         <TableCell>{row.clockIn ?? "—"}</TableCell>
                         <TableCell>{row.clockOut ?? "—"}</TableCell>
                         <TableCell>
                           {row.dayCredit.creditedHours ? (
                             <>
-                              <span className="font-medium tabular-nums">
+                              <span
+                                className={`font-medium tabular-nums ${isGreenWorkday(row.dayCredit.creditedHours, policy.standardDailyHours) ? "text-emerald-700 dark:text-emerald-300" : ""}`}
+                              >
                                 {row.dayCredit.creditedHours}h
                               </span>
                               {row.dayCredit.complete && (
@@ -1324,17 +1359,15 @@ function AttendanceAdminContent() {
                                   return;
                                 }
                                 setEditingRecordId(row.id);
+                                setEditingRecordVersion(storedRecord.recordVersion);
+                                setManualReason("");
                                 setManualEmployeeId(row.employee.id);
                                 setManualClockIn(row.clockIn ?? "");
                                 setManualClockOut(row.clockOut ?? "");
                                 setManualBreak(String(storedRecord.breakMinutes ?? 0));
                                 setManualShiftId(storedRecord.shiftId ?? "Standard Day");
                                 setManualLocation(storedRecord.location ?? "");
-                                setManualSource(
-                                  row.source === "Hardware Terminal"
-                                    ? "Hardware Terminal"
-                                    : "Manual Entry",
-                                );
+                                setManualSource("Manual Entry");
                                 setManualOpen(true);
                               }}
                             >
@@ -1978,6 +2011,9 @@ function AttendanceAdminContent() {
               <Button
                 onClick={() => {
                   setEditingRecordId(null);
+                  setEditingRecordVersion(undefined);
+                  setManualReason("");
+                  setManualSource("Manual Entry");
                   setManualEmployeeId("");
                   setManualClockIn("09:00");
                   setManualClockOut("18:00");
@@ -2076,8 +2112,8 @@ function AttendanceAdminContent() {
                   Use VIA office hours
                 </Button>
                 <p className="mt-2 text-sm text-muted-foreground">
-                  Daily hours are working time, excluding the break. Changes also update company and
-                  timesheet daily hours. Flexible finish times follow the saved hours and break.
+                  Daily hours use clock-in to clock-out. Changes also update company and timesheet
+                  daily hours. Flexible finish times follow the saved hours and break.
                 </p>
               </div>
               <div className="space-y-2">
@@ -2622,14 +2658,18 @@ function AttendanceAdminContent() {
         </DialogContent>
       </Dialog>
 
-      <Dialog open={manualOpen} onOpenChange={setManualOpen}>
+      <Dialog open={manualOpen} onOpenChange={(open) => !savingManualRecord && setManualOpen(open)}>
         <DialogContent>
           <DialogHeader>
             <DialogTitle>
               {editingRecordId ? "Edit Attendance Record" : "Manual Attendance Entry"}
             </DialogTitle>
             <DialogDescription>
-              This action is stored with your identity and reason in the audit history.
+              {editingRecordId
+                ? currentUser.activeRole === "Super Admin"
+                  ? "These become the official times. If your edit resolves a pending correction, it’s approved with your name in the history."
+                  : "The times you save become the official attendance times. Original punches stay in the history."
+                : "This entry is stored with your identity in the audit history."}
             </DialogDescription>
           </DialogHeader>
           <div className="grid gap-4 py-2 sm:grid-cols-2">
@@ -2637,6 +2677,7 @@ function AttendanceAdminContent() {
               <label className="text-sm font-medium">Employee</label>
               <SearchableSelect
                 value={manualEmployeeId}
+                disabled={Boolean(editingRecordId)}
                 onValueChange={setManualEmployeeId}
                 placeholder={"Select employee"}
                 options={[
@@ -2679,21 +2720,36 @@ function AttendanceAdminContent() {
                 onChange={(event) => setManualBreak(event.target.value)}
               />
             </div>
-            <div className="space-y-2">
-              <label className="text-sm font-medium">Source</label>
-              <Select
-                value={manualSource}
-                onValueChange={(value) => setManualSource(value as typeof manualSource)}
-              >
-                <SelectTrigger>
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="Manual Entry">Manual Entry</SelectItem>
-                  <SelectItem value="Hardware Terminal">Hardware Terminal</SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
+            {!editingRecordId && (
+              <div className="space-y-2">
+                <label className="text-sm font-medium">Source</label>
+                <Select
+                  value={manualSource}
+                  onValueChange={(value) => setManualSource(value as typeof manualSource)}
+                >
+                  <SelectTrigger>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="Manual Entry">Manual Entry</SelectItem>
+                    <SelectItem value="Hardware Terminal">Hardware Terminal</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+            )}
+            {editingRecordId && (
+              <div className="space-y-2 sm:col-span-2">
+                <label htmlFor="attendance-edit-reason" className="text-sm font-medium">
+                  Reason for edit *
+                </label>
+                <Textarea
+                  id="attendance-edit-reason"
+                  value={manualReason}
+                  onChange={(event) => setManualReason(event.target.value)}
+                  maxLength={1000}
+                />
+              </div>
+            )}
             <div className="space-y-2 sm:col-span-2">
               <label className="text-sm font-medium">Location</label>
               <Input
@@ -2703,11 +2759,27 @@ function AttendanceAdminContent() {
             </div>
           </div>
           <DialogFooter>
-            <Button variant="outline" onClick={() => setManualOpen(false)}>
+            <Button
+              variant="outline"
+              disabled={savingManualRecord}
+              onClick={() => setManualOpen(false)}
+            >
               Cancel
             </Button>
-            <Button disabled={!manualEmployeeId || !date} onClick={saveManualRecord}>
-              Save Record
+            <Button
+              disabled={
+                savingManualRecord ||
+                !manualEmployeeId ||
+                !date ||
+                Boolean(editingRecordId && manualReason.trim().length < 5)
+              }
+              onClick={saveManualRecord}
+            >
+              {savingManualRecord
+                ? "Saving…"
+                : editingRecordId
+                  ? "Save corrected times"
+                  : "Save Record"}
             </Button>
           </DialogFooter>
         </DialogContent>

@@ -2,8 +2,14 @@ import "@tanstack/react-start/server-only";
 import { syncEmployeeAttendanceTracking } from "./attendance-tracking.repository.server.ts";
 import { assignSupervisorApprovalAccess } from "./supervisor-access.repository.server.ts";
 import { isHrOwnedSetupTask } from "../../data/hr-owned-fields.ts";
+import { positionBelongsToDepartment } from "../../data/employment-position-options.ts";
 import { assertOffboardingCaseActive } from "../../data/offboarding-policy.ts";
 import { isSupervisorOptionalPosition } from "../../data/executive-reporting.ts";
+import { employmentCalendarDate } from "../../data/employment-change-policy.ts";
+import {
+  hasRequiredPersonalDetails,
+  statusWhenReadyForStaffRequests,
+} from "../../data/staff-request-readiness.ts";
 import {
   actorIsIndependentHrReviewer,
   assignedIndependentHrReviewer,
@@ -1543,6 +1549,7 @@ export async function saveOnboardingSelfServiceInDatabase(
     if (row.task.status === "Completed" || row.task.status === "Waived")
       throw new Error("This onboarding task has already been completed.");
 
+    let statusOnPersonalSave: "Active" | "Probation" | undefined;
     if (input.kind === "employment_details") {
       const details = input.details;
       const managerEmail = details.lineManagerEmail.trim().toLowerCase();
@@ -1624,7 +1631,7 @@ export async function saveOnboardingSelfServiceInDatabase(
         )
       )
         throw new Error("Select your confirmed employment details before continuing.");
-      if (position.departmentId && position.departmentId !== department.id)
+      if (!positionBelongsToDepartment(position.departmentId, department))
         throw new Error("The selected position does not belong to the selected department.");
       if (!managerEmail && !isSupervisorOptionalPosition(position.name))
         throw new Error("Select an active supervisor for this position.");
@@ -1856,9 +1863,25 @@ export async function saveOnboardingSelfServiceInDatabase(
       ) {
         throw new Error("Complete all required personal and emergency-contact information.");
       }
+      if (
+        row.employee.status === "Onboarding" &&
+        row.employee.employmentConfirmationStatus === "Confirmed"
+      ) {
+        const [settings] = await tx
+          .select({ timezone: appSettings.timezone })
+          .from(appSettings)
+          .where(eq(appSettings.organisationId, organisationId))
+          .limit(1);
+        statusOnPersonalSave = statusWhenReadyForStaffRequests(
+          row.employee,
+          hasRequiredPersonalDetails(details),
+          employmentCalendarDate(settings?.timezone ?? "UTC"),
+        );
+      }
       await tx
         .update(employees)
         .set({
+          ...(statusOnPersonalSave ? { status: statusOnPersonalSave } : {}),
           dateOfBirth: details.dateOfBirth,
           gender: details.gender,
           nationality: details.nationality.trim(),
@@ -1958,13 +1981,14 @@ export async function saveOnboardingSelfServiceInDatabase(
         .limit(1);
       const today = new Date().toISOString().slice(0, 10);
       const nextStatus =
-        progress.progressPercentage === 100 && row.employee.status === "Onboarding"
+        statusOnPersonalSave ??
+        (progress.progressPercentage === 100 && row.employee.status === "Onboarding"
           ? latestEmployee?.staffEntryType === "New Employee" &&
             latestEmployee.probationEndDate &&
             latestEmployee.probationEndDate > today
             ? "Probation"
             : "Active"
-          : row.employee.status;
+          : row.employee.status);
       await tx
         .update(employees)
         .set({
@@ -1978,6 +2002,13 @@ export async function saveOnboardingSelfServiceInDatabase(
         .where(eq(employees.id, row.employee.id));
       await recordProfileSetupCompletion(tx, organisationId, row.employee, actor);
     }
+    const afterSummary = {
+      caseId: input.caseId,
+      form: input.kind,
+      ...(statusOnPersonalSave
+        ? { previousEmployeeStatus: row.employee.status, employeeStatus: statusOnPersonalSave }
+        : {}),
+    };
     await tx
       .insert(auditEvents)
       .values(
@@ -1990,7 +2021,7 @@ export async function saveOnboardingSelfServiceInDatabase(
           input.kind === "bank_details"
             ? "Submitted encrypted onboarding bank details"
             : "Submitted onboarding personal details",
-          { caseId: input.caseId, form: input.kind },
+          afterSummary,
         ),
       );
   });
@@ -2004,6 +2035,7 @@ export async function decideEmploymentDetailsInDatabase(
     note: string;
   },
   actor: AuditActorContext,
+  expectedVersion?: number,
 ): Promise<void> {
   if (actor.employeeId === input.employeeId)
     throw new Error("You cannot confirm your own employment details.");
@@ -2025,6 +2057,8 @@ export async function decideEmploymentDetailsInDatabase(
       .limit(1)
       .for("update");
     if (!employee) throw new Error("Employee not found.");
+    if (expectedVersion !== undefined && employee.recordVersion !== expectedVersion)
+      throw new Error("These employment details changed. Refresh and review them again.");
     const hrOwner = await employeeHasHrRole(organisationId, employee.id, tx);
     const assignedReviewer = await assignedIndependentHrReviewer(
       organisationId,
@@ -2093,7 +2127,7 @@ export async function decideEmploymentDetailsInDatabase(
       ]);
       if (!department || !position || !location || !employmentType)
         throw new Error("One of the submitted employment options is no longer active.");
-      if (position.departmentId && position.departmentId !== department.id)
+      if (!positionBelongsToDepartment(position.departmentId, department))
         throw new Error("The submitted position no longer belongs to the selected department.");
     }
 
@@ -2217,7 +2251,10 @@ export async function decideEmploymentDetailsInDatabase(
     }
 
     const [settings] = await tx
-      .select({ probationDurationMonths: appSettings.probationDurationMonths })
+      .select({
+        probationDurationMonths: appSettings.probationDurationMonths,
+        timezone: appSettings.timezone,
+      })
       .from(appSettings)
       .where(eq(appSettings.organisationId, organisationId))
       .limit(1);
@@ -2225,15 +2262,28 @@ export async function decideEmploymentDetailsInDatabase(
     probationDate.setUTCMonth(
       probationDate.getUTCMonth() + Math.max(0, settings?.probationDurationMonths ?? 3),
     );
-    const today = new Date().toISOString().slice(0, 10);
-    const confirmedStatus =
-      employee.profileSetupStatus === "Completed" &&
-      proposed.staffEntryType === "New Employee" &&
-      probationDate.toISOString().slice(0, 10) > today
-        ? "Probation"
-        : employee.profileSetupStatus === "Completed"
-          ? "Active"
-          : employee.status;
+    const today = employmentCalendarDate(settings?.timezone ?? "UTC");
+    const existingEmployee = proposed.staffEntryType === "Existing Employee";
+    if (input.decision === "Confirmed" && existingEmployee && proposed.startDate > today)
+      throw new Error("An existing employee's VIA start date cannot be in the future.");
+    // Employment status and the documents/personal-details checklist are separate for existing staff.
+    // Do not reactivate an inactive employee or skip new-hire onboarding/probation requirements.
+    let confirmedStatus = employee.status;
+    if (input.decision === "Confirmed" && employee.status === "Onboarding") {
+      if (existingEmployee) confirmedStatus = "Active";
+      else
+        confirmedStatus =
+          statusWhenReadyForStaffRequests(
+            {
+              ...employee,
+              employmentConfirmationStatus: "Confirmed",
+              startDate: proposed.startDate,
+              probationEndDate: probationDate.toISOString().slice(0, 10),
+            },
+            hasRequiredPersonalDetails(employee) || employee.profileSetupStatus === "Completed",
+            today,
+          ) ?? employee.status;
+    }
 
     await tx
       .update(employees)
@@ -2400,6 +2450,8 @@ export async function decideEmploymentDetailsInDatabase(
         {
           previousStatus: employee.employmentConfirmationStatus,
           status: input.decision,
+          previousEmployeeStatus: employee.status,
+          employeeStatus: confirmedStatus,
           submittedDetails: proposed,
           submittedStartDate: proposed.startDate,
           submittedLineManagerId: confirmedManagerId,

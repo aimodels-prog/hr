@@ -1,7 +1,8 @@
 import { createServerFn } from "@tanstack/react-start";
 import * as z from "zod";
 import { canChangeCompanySettings } from "../auth/company-setup-policy.ts";
-import { and, asc, eq, isNull } from "drizzle-orm";
+import { and, asc, eq, isNull, sql } from "drizzle-orm";
+import { parseApprovalRoutingSettings } from "../data/approval-routing-settings.ts";
 
 import { getDatabaseClient } from "../db/client.ts";
 import { getAppSettings, saveAppSettings } from "../db/repositories/settings.repository.server.ts";
@@ -13,7 +14,7 @@ import {
 } from "../db/repositories/independent-hr-reassignment.repository.server.ts";
 import { reconcileAnnualCarryExpiryInDatabase } from "../db/repositories/leave.repository.server.ts";
 import { auditEvents } from "../db/schema/system.ts";
-import { employees, users } from "../db/schema/employee.ts";
+import { employees, roles, userRoles, users } from "../db/schema/employee.ts";
 import {
   resolveDefaultOrganisationId,
   resolveOrganisationIdForActor,
@@ -51,6 +52,7 @@ const AppSettingsInputSchema = z.object({
       managerlessExecutiveTravelReviewerRole: z.enum(["Accounts", "HR"]),
       managerlessExecutiveTravelNotifyHr: z.boolean(),
       managerlessExecutiveAttendanceReviewerEmployeeId: z.string().uuid().nullable(),
+      selfAttendanceApproverEmployeeId: z.uuid().nullable().optional(),
     })
     .optional(),
   leaveYearEnd: z.string().regex(/^\d{2}-\d{2}$/, "Format must be MM-DD"),
@@ -95,12 +97,27 @@ export const getApprovalRoutingOptionsFn = createServerFn({ method: "POST" })
     );
     if (!verified || !actor || !actor.roles.some((role) => role === "HR" || role === "Super Admin"))
       throw new Error("Only HR or Super Admin can view approval routing choices.");
-    return getDatabaseClient()
+    const db = getDatabaseClient();
+    const dualRole = (code: "HR" | "Super Admin") =>
+      db
+        .select({ id: userRoles.roleId })
+        .from(userRoles)
+        .innerJoin(roles, eq(roles.id, userRoles.roleId))
+        .where(
+          and(
+            eq(userRoles.organisationId, orgId),
+            eq(userRoles.userId, users.id),
+            eq(roles.code, code),
+            isNull(roles.archivedAt),
+          ),
+        );
+    return db
       .select({
         employeeId: employees.id,
         name: employees.preferredName,
         legalName: employees.legalName,
         workEmail: employees.workEmail,
+        selfAttendanceEligible: sql<boolean>`exists (${dualRole("HR")}) and exists (${dualRole("Super Admin")})`,
       })
       .from(employees)
       .innerJoin(
@@ -368,7 +385,10 @@ export const saveAppSettingsFn = createServerFn({ method: "POST" })
     const completeSettings: AppSettings = {
       ...previous,
       ...settings,
-      approvalRouting: settings.approvalRouting ?? previous.approvalRouting,
+      approvalRouting: parseApprovalRoutingSettings({
+        ...previous.approvalRouting,
+        ...settings.approvalRouting,
+      }),
       id: previous.id,
       createdAt: settings.createdAt ?? previous.createdAt ?? new Date().toISOString(),
       createdBy: settings.createdBy ?? previous.createdBy ?? actor.userId,

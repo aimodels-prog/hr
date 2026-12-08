@@ -1,20 +1,8 @@
-import { isAbsenceLeave, isEffectiveLeave, isRemoteWorkMarker } from "./approved-leave.ts";
-import { leaveDisplayType } from "./leave-presentation.ts";
+import { leaveCalendarEvent, type CalendarLeaveRequest } from "./leave-calendar-labels.ts";
 import type { TimesheetPeriod } from "./timesheet-types.ts";
 
-export interface HistoricalLeaveSource {
-  startDate: string;
-  endDate: string;
-  isHalfDay: boolean;
-  status: string;
-  policySnapshot?: { name?: string; type?: string; workingDates?: string[] } | null;
-}
-
-export interface HistoricalLeaveEvent {
-  label: string;
-  kind: "Leave" | "Remote Work";
-  halfDay: boolean;
-}
+export type HistoricalLeaveSource = CalendarLeaveRequest;
+export type HistoricalLeaveEvent = NonNullable<ReturnType<typeof leaveCalendarEvent>>;
 
 export interface HistoricalLeaveDay {
   date: string;
@@ -86,17 +74,11 @@ export function historicalLeaveMonths({
 
   for (const request of leaveRequests) {
     // Pending cancellation/amendment does not revoke the original approval.
-    if (!isEffectiveLeave(request)) continue;
-    if (!isAbsenceLeave(request) && !isRemoteWorkMarker(request)) continue;
+    const event = leaveCalendarEvent(request);
+    if (!event) continue;
     if (!validDate(request.startDate) || !validDate(request.endDate)) continue;
     if (request.endDate < request.startDate) continue;
 
-    const remote = isRemoteWorkMarker(request);
-    const event: HistoricalLeaveEvent = {
-      label: remote ? "Remote Work" : leaveDisplayType(request),
-      kind: remote ? "Remote Work" : "Leave",
-      halfDay: request.isHalfDay,
-    };
     for (const date of approvedDates(request, asOfDate)) {
       const month = date.slice(0, 7);
       if (periods.some((period) => period.startDate <= date && period.endDate >= date)) continue;
@@ -106,7 +88,7 @@ export function historicalLeaveMonths({
         !events.some(
           (existing) =>
             existing.label === event.label &&
-            existing.kind === event.kind &&
+            existing.category === event.category &&
             existing.halfDay === event.halfDay,
         )
       )

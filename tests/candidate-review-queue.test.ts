@@ -24,8 +24,9 @@ test("vacancy review queue keeps the same candidate order and filters", () => {
       applicationSource: "Careers Portal",
       applicationView: "review",
       applicationSort: "score",
-      pipelineView: "all",
+      pipelineView: "shortlisted",
       pipelineSearch: "",
+      folderFilter: "folder-a",
       scrollY: 420,
       listScrollTop: 190,
     });
@@ -33,6 +34,7 @@ test("vacancy review queue keeps the same candidate order and filters", () => {
     assert.deepEqual(restored?.candidateIds, ["person-c", "person-a", "person-b"]);
     assert.equal(restored?.applicationSearch, "engineer");
     assert.equal(restored?.applicationSort, "score");
+    assert.equal(restored?.folderFilter, "folder-a");
     assert.equal(restored?.listScrollTop, 190);
     assert.equal(readCandidateReviewQueue("role-b"), null);
   } finally {

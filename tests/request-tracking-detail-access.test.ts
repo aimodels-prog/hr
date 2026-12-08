@@ -5,8 +5,7 @@ import { reviewedEmployeeCurrentDetailsPolicy } from "../src/lib/data/request-tr
 
 test("historical Employee reviewers need a current exact assignment for private details", () => {
   assert.deepEqual(reviewedEmployeeCurrentDetailsPolicy("employee_documents"), {
-    kind: "assigned",
-    module: "Document",
+    kind: "omit",
   });
   assert.deepEqual(reviewedEmployeeCurrentDetailsPolicy("training_records"), {
     kind: "assigned",

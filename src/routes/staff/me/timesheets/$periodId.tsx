@@ -1,7 +1,12 @@
 import { createFileRoute, Link, useRouter } from "@tanstack/react-router";
-import { useState, useMemo, useEffect } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useState, useMemo, useEffect, useRef, useCallback } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useTimesheetReviewRefresh } from "@/components/timesheets/use-timesheet-review-refresh";
+import { OWN_TIMESHEET_SUMMARIES } from "@/components/timesheets/use-own-timesheet-summaries";
+import { isGreenWorkday } from "@/lib/data/working-hours";
+import { formatWorkedMinutes } from "@/lib/data/live-attendance";
 import { listOwnApprovedTimeAwayMonthFn } from "@/lib/server-functions/time-away.server";
+import { getOwnCurrentTimesheetReviewFn } from "@/lib/server-functions/timesheet.server";
 import { PageHeader } from "@/components/ui/page-header";
 import { TimesheetDayNavigation } from "@/components/timesheets/day-navigation";
 import { timesheetPeriodLabel, isConfiguredTimesheetPeriod } from "@/lib/data/timesheet-periods";
@@ -24,6 +29,8 @@ import { LeaveService } from "@/lib/data/leave-service";
 import { leaveDisplayType } from "@/lib/data/leave-presentation";
 import { recordedAttendanceHours } from "@/lib/data/recorded-hours";
 import { SettingsService } from "@/lib/data/settings-service";
+import { usePublicHolidays } from "@/components/attendance/use-public-holidays";
+import { publicHolidayOn } from "@/lib/data/public-holiday-calendar";
 import { Card, CardContent, CardHeader, CardTitle, CardFooter } from "@/components/ui/card";
 import {
   Table,
@@ -72,13 +79,20 @@ export const Route = createFileRoute("/staff/me/timesheets/$periodId")({
 function TimesheetEntryRoute() {
   const { periodId } = Route.useParams();
   const router = useRouter();
+  const queryClient = useQueryClient();
   const currentUser = useCurrentUser();
+  const { data: holidayCalendar = [] } = usePublicHolidays();
 
   const tsService = useMemo(() => new TimesheetService(), []);
   const attendanceService = useMemo(() => new AttendanceService(), []);
   const leaveService = useMemo(() => new LeaveService(), []);
 
   const [timesheet, setTimesheet] = useState<TimesheetWithEntries | null>(null);
+  const savedSheet = useRef<TimesheetWithEntries | null>(null);
+  const loadSavedSheet = useCallback((sheet: TimesheetWithEntries) => {
+    savedSheet.current = sheet;
+    setTimesheet(sheet);
+  }, []);
   const [dayPage, setDayPage] = useState(0);
   const [isCertifyOpen, setIsCertifyOpen] = useState(false);
   const [isCopyConfirmOpen, setIsCopyConfirmOpen] = useState(false);
@@ -90,17 +104,56 @@ function TimesheetEntryRoute() {
   const locations = getMasterDataRepository("locations").list();
 
   useEffect(() => {
+    let active = true;
     if (currentUser?.employeeId && periodId) {
       setSelectedDate(null);
       void tsService
         .getOrCreateTimesheetAsync(currentUser.employeeId, periodId, currentUser.getActorContext())
-        .then((ts) => setTimesheet(JSON.parse(JSON.stringify(ts))))
+        .then((sheet) => {
+          if (active) loadSavedSheet(sheet);
+        })
         .catch((error: unknown) => {
+          if (!active) return;
           toast.error(error instanceof Error ? error.message : "Failed to load timesheet");
           router.history.back();
         });
     }
-  }, [currentUser, periodId, router.history, tsService]);
+    return () => {
+      active = false;
+    };
+  }, [currentUser, periodId, router.history, tsService, loadSavedSheet]);
+
+  useTimesheetReviewRefresh(currentUser.getActorContext(), () => {
+    void queryClient.invalidateQueries({ queryKey: ["timesheet-live-review", currentUser.id] });
+    void queryClient.invalidateQueries({ queryKey: ["own-approved-time-away", currentUser.id] });
+    void queryClient.invalidateQueries({ queryKey: [OWN_TIMESHEET_SUMMARIES, currentUser.id] });
+    const employeeId = currentUser.employeeId;
+    const fresh =
+      employeeId &&
+      tsService
+        .getTimesheetsForEmployee(employeeId, currentUser.getActorContext())
+        .find((sheet) => sheet.periodId === periodId);
+    if (!fresh) return;
+    const prior = savedSheet.current;
+    if (!prior || prior.periodId !== periodId || fresh.recordVersion < prior.recordVersion) return;
+    // Keep unsaved project rows and the original version check. Refresh derived leave and holiday rows.
+    if (timesheet && timesheet !== prior && ["Draft", "Returned"].includes(fresh.status)) {
+      setTimesheet({
+        ...timesheet,
+        expectedHours: fresh.expectedHours,
+        entries: [
+          ...timesheet.entries.filter(
+            (entry) => !entry.isLeave && !entry.isHoliday && !entry.isRemoteWork,
+          ),
+          ...fresh.entries.filter(
+            (entry) => entry.isLeave || entry.isHoliday || entry.isRemoteWork,
+          ),
+        ],
+      });
+    } else {
+      loadSavedSheet(fresh);
+    }
+  });
 
   const month = tsService
     .getPeriods()
@@ -121,6 +174,36 @@ function TimesheetEntryRoute() {
       }),
     enabled: Boolean(month && currentUser.employeeId),
     staleTime: 30_000,
+    refetchInterval: 60_000,
+  });
+  const reviewId = timesheet?.databaseId ?? timesheet?.id;
+  const canUseLiveReview = Boolean(
+    timesheet &&
+    timesheet === savedSheet.current &&
+    ["Draft", "Returned", "Pending Manager", "Pending HR"].includes(timesheet.status),
+  );
+  const liveReviewQuery = useQuery({
+    queryKey: [
+      "timesheet-live-review",
+      currentUser.id,
+      currentUser.activeRole,
+      reviewId,
+      timesheet?.recordVersion,
+    ],
+    queryFn: () =>
+      getOwnCurrentTimesheetReviewFn({
+        data: {
+          actor: {
+            actorId: currentUser.id,
+            actorEmail: currentUser.workspaceEmail,
+            activeRole: currentUser.activeRole,
+          },
+          timesheetId: reviewId!,
+        },
+      }),
+    enabled: Boolean(reviewId && canUseLiveReview),
+    staleTime: 20_000,
+    refetchInterval: 60_000,
   });
 
   if (!timesheet) return <div>Loading...</div>;
@@ -214,7 +297,7 @@ function TimesheetEntryRoute() {
         timesheet,
         currentUser.getActorContext(),
       );
-      setTimesheet(saved);
+      loadSavedSheet(saved);
       toast.success("Draft saved");
     } catch (error: unknown) {
       toast.error(error instanceof Error ? error.message : "Failed to save draft.");
@@ -235,7 +318,7 @@ function TimesheetEntryRoute() {
         timesheet.id,
         currentUser.getActorContext(),
       );
-      setTimesheet(submitted);
+      loadSavedSheet(submitted);
       toast.success("Timesheet sent to your manager");
     } catch (error: unknown) {
       toast.error(error instanceof Error ? error.message : "Validation failed.");
@@ -249,7 +332,7 @@ function TimesheetEntryRoute() {
         periodId,
         currentUser.getActorContext(),
       );
-      setTimesheet(copied);
+      loadSavedSheet(copied);
       toast.success("Copied rows from previous month.");
     } catch (error: unknown) {
       toast.error(error instanceof Error ? error.message : "Previous month could not be copied.");
@@ -281,13 +364,18 @@ function TimesheetEntryRoute() {
   });
 
   const approvedAway = approvedAwayQuery.data ?? [];
-  const reconciliation = tsService.reconcileAttendance(timesheet, approvedAway);
+  const currentReview =
+    canUseLiveReview && liveReviewQuery.data?.version === timesheet.recordVersion
+      ? liveReviewQuery.data.reconciliation
+      : undefined;
+  const reconciliation = currentReview ?? tsService.reconcileAttendance(timesheet, approvedAway);
   const hasProjectComparison = reconciliation.days.some((day) => (day.projectHours ?? 0) > 0);
   const summary = tsService.getPeriodSummary(
     currentUser.employeeId!,
     period!,
     timesheet,
     approvedAway,
+    currentReview,
   );
   const diff = Number((summary.workedHours - summary.requiredWorkHours).toFixed(2));
   const periodWorkTargetMet = meetsTimesheetWorkTarget(
@@ -334,9 +422,14 @@ function TimesheetEntryRoute() {
     timesheet.entries.some(
       (entry) => entry.isRemoteWork && Object.hasOwn(entry.hours, focusedDate),
     ) || leaveRequests.some((request) => isApprovedRemoteWork(request, focusedDate));
-  const focusedHoliday = timesheet.entries.some(
-    (entry) => entry.isHoliday && entry.hours[focusedDate],
-  );
+  const focusedHolidayName = publicHolidayOn(
+    holidayCalendar,
+    focusedDate,
+    currentUser.currentEmployee?.location,
+  )?.name;
+  const focusedHoliday =
+    Boolean(focusedHolidayName) ||
+    timesheet.entries.some((entry) => entry.isHoliday && entry.hours[focusedDate]);
   const focusedRecord = employeeRecords.find((record) => record.date === focusedDate);
   const focusedCorrections = corrections.filter(
     (correction) =>
@@ -364,7 +457,8 @@ function TimesheetEntryRoute() {
   const shortDay = (date: string, worked = 0, leave = 0, holiday = 0) => {
     if (date >= todayDate || (currentUser.currentEmployee?.startDate ?? "") > date) return false;
     if (!workingDays.includes(parseISO(date).getDay())) return false;
-    return worked + 0.01 < Math.max(0, dailyWorkTarget - leave - holiday);
+    const expected = Math.max(0, dailyWorkTarget - leave - holiday);
+    return expected > 0 && !isGreenWorkday(worked + leave + holiday, dailyWorkTarget);
   };
   const focusedShort = shortDay(
     focusedDate,
@@ -377,11 +471,7 @@ function TimesheetEntryRoute() {
     focusedCorrections.some((correction) =>
       ["Pending Manager", "Pending HR"].includes(correction.status),
     ) ||
-    focusedLeaveRequests.some(
-      (request) =>
-        !isEffectiveLeave(request) &&
-        !["Rejected", "Cancelled", "Declined"].includes(request.status),
-    );
+    focusedLeaveRequests.some((request) => /pending|awaiting/i.test(request.status));
   const hasAttendanceDifference = reconciliation.days.some((day) =>
     ["Variance", "Missing Attendance", "Missing Timesheet", "Incomplete Attendance"].includes(
       day.status,
@@ -480,9 +570,9 @@ function TimesheetEntryRoute() {
                 How daily hours are counted
               </summary>
               <p className="mt-2 max-w-2xl">
-                Complete attendance can fill work hours automatically. Your scheduled break is
-                excluded. Green means the daily target is met, not that overtime is approved. Paid
-                leave and approved remote work count toward the target; unpaid leave does not.
+                Recorded hours are shown as worked. A day turns green at 8h 30m; the target is still
+                9h. Paid leave and approved remote work count toward the target; unpaid leave does
+                not.
               </p>
             </details>
           </CardHeader>
@@ -500,6 +590,11 @@ function TimesheetEntryRoute() {
               ))}
               {allDays.map((dayDate) => {
                 const date = format(dayDate, "yyyy-MM-dd");
+                const holidayName = publicHolidayOn(
+                  holidayCalendar,
+                  date,
+                  currentUser.currentEmployee?.location,
+                )?.name;
                 const day = attendanceDays.get(date);
                 const weekend = isTimesheetWeekend(dayDate, workingDays);
                 const paid = paidLeaveHours(date);
@@ -522,8 +617,7 @@ function TimesheetEntryRoute() {
                 const pendingLeave = leaveRequests.some(
                   (request) =>
                     approvedLeaveCoversDate(request, date) &&
-                    !isEffectiveLeave(request) &&
-                    !["Rejected", "Cancelled", "Declined"].includes(request.status),
+                    /pending|awaiting/i.test(request.status),
                 );
                 const pendingVisit = visits.some(
                   (visit) => visit.date === date && visit.status === "Pending HR",
@@ -562,7 +656,7 @@ function TimesheetEntryRoute() {
                 const dayLabel = timesheetCalendarDayLabel({
                   weekend,
                   leaveName,
-                  holiday: holidayHours(date) > 0,
+                  holiday: Boolean(holidayName) || holidayHours(date) > 0,
                   unpaid,
                   remoteWork,
                   attendanceStatus: day?.attendanceStatus,
@@ -572,20 +666,28 @@ function TimesheetEntryRoute() {
                     key={date}
                     type="button"
                     aria-pressed={focusedDate === date}
-                    aria-label={`${date}: ${worked} hours worked, ${credit} hours credited, ${dayLabel}${targetMet ? ", daily hours target met" : ""}${pending ? ", approval pending" : ""}${issue ? ", needs review" : ""}`}
+                    title={holidayName ? `Public holiday: ${holidayName}` : undefined}
+                    aria-label={`${date}: ${worked} hours worked, ${credit} hours credited, ${dayLabel}${holidayName ? `, public holiday: ${holidayName}` : ""}${targetMet && credit >= dailyWorkTarget ? ", daily hours target met" : ""}${pending ? ", approval pending" : ""}${issue ? ", needs review" : ""}`}
                     onClick={() => setSelectedDate(date)}
-                    className={`min-h-20 rounded-lg border p-1.5 text-left transition-colors hover:border-primary sm:p-2 ${targetMet ? "bg-emerald-50 text-emerald-950 dark:bg-emerald-950/30 dark:text-emerald-100" : weekend ? "bg-muted/30" : "bg-card"} ${focusedDate === date ? "ring-2 ring-primary" : ""} ${issue ? "border-amber-400" : targetMet ? "border-emerald-300 dark:border-emerald-800" : ""}`}
+                    className={`min-h-20 rounded-lg border p-1.5 text-left transition-colors hover:border-primary sm:p-2 ${targetMet && !issue && !pending ? "border-emerald-300 bg-emerald-50 text-emerald-950 dark:border-emerald-800 dark:bg-emerald-950/30 dark:text-emerald-100" : weekend ? "bg-muted/30" : "bg-card"} ${focusedDate === date ? "ring-2 ring-primary" : ""} ${issue || pending ? "border-amber-400" : ""}`}
                   >
                     <span className="block text-xs text-muted-foreground">
                       {format(dayDate, "d")}
                     </span>
-                    <span className="block text-sm font-semibold">{credit} h</span>
+                    <span className="block text-sm font-semibold">
+                      {formatWorkedMinutes(Math.round(credit * 60))}
+                    </span>
                     {worked > 0 && paid + holidayHours(date) > 0 && (
                       <span className="block text-[10px]">{worked} h worked</span>
                     )}
                     <span className="block truncate text-[10px] text-muted-foreground sm:text-xs">
                       {dayLabel}
                     </span>
+                    {holidayName && dayLabel !== "Public holiday" && (
+                      <span className="block text-[10px] font-medium text-primary">
+                        Public holiday
+                      </span>
+                    )}
                     {(pending || issue) && (
                       <span className="mt-1 block text-[10px] font-medium text-amber-700">
                         {pending ? "Pending" : "Review"}
@@ -631,7 +733,7 @@ function TimesheetEntryRoute() {
                     {focusedRecord.officeExceptionLabel
                       ? "Approved office credit"
                       : "Recorded presence"}
-                    : {recordedAttendanceHours(focusedRecord)} h before break deduction
+                    : {recordedAttendanceHours(focusedRecord)} h clocked
                     {recordedAttendanceHours(focusedRecord) > (focusedDay?.timesheetWorkHours ?? 0)
                       ? " · Extra presence is not automatic overtime"
                       : ""}
@@ -671,7 +773,11 @@ function TimesheetEntryRoute() {
                   )}
                 </div>
               )}
-              {focusedHoliday && <p className="mt-2">Public holiday</p>}
+              {focusedHoliday && (
+                <p className="mt-2">
+                  Public holiday{focusedHolidayName && ` · ${focusedHolidayName}`}
+                </p>
+              )}
               {focusedRemoteWork && (
                 <p className="mt-2">
                   Approved remote work counts toward your scheduled work hours.
@@ -749,9 +855,7 @@ function TimesheetEntryRoute() {
           <CardContent className="space-y-4">
             <div className="grid gap-3 sm:grid-cols-3">
               <div className="rounded-lg border bg-muted/20 p-3">
-                <div className="text-xs text-muted-foreground">
-                  Work hours from attendance (break excluded)
-                </div>
+                <div className="text-xs text-muted-foreground">Hours from attendance</div>
                 <div className="text-xl font-semibold">{reconciliation.attendanceHours}</div>
               </div>
               <div className="rounded-lg border bg-muted/20 p-3">

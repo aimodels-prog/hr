@@ -10,6 +10,8 @@ import {
 } from "../src/lib/db/repositories/settings.repository.server.ts";
 import { processLeaveUsageReminders } from "../src/lib/db/repositories/leave-reminder.repository.server.ts";
 import { listTasksForActorInDatabase } from "../src/lib/db/repositories/task.repository.server.ts";
+import { listTrackedRequests } from "../src/lib/db/repositories/request-tracking.repository.server.ts";
+import { cancelOwnPendingRequestInDatabase } from "../src/lib/db/repositories/request-cancellation.repository.server.ts";
 
 import {
   approveLeaveRequestInDatabase,
@@ -17,9 +19,11 @@ import {
   createLeaveRequestInDatabase,
   exportLeaveRequestsCsvInDatabase,
   listLeaveSnapshotForActor,
+  quoteAnnualFundingForOwnRequest,
   processScheduledLeaveRollover,
   requestLeaveChangeInDatabase,
   rolloverLeaveBalancesInDatabase,
+  setEmployeeLeaveBalanceInDatabase,
   updateLeavePolicyInDatabase,
 } from "../src/lib/db/repositories/leave.repository.server.ts";
 
@@ -1075,6 +1079,408 @@ test(
         /independent approval arrangement/,
         "the HR-only ordinary route must not bypass special approval safeguards",
       );
+
+      await sql`UPDATE employees SET line_manager_id=${hrEmployeeId} WHERE id=${employeeId}`;
+      const alternateHrDay = new Date(specialExecutiveDay);
+      alternateHrDay.setUTCDate(alternateHrDay.getUTCDate() + 7);
+      const withSeparateHr = await createLeaveRequestInDatabase(
+        organisationId,
+        {
+          ...executiveInput(employeeId),
+          startDate: isoDate(alternateHrDay),
+          endDate: isoDate(alternateHrDay),
+          handoverContactId: colleagueEmployeeId,
+          specialRequestReason: "A second HR reviewer is available",
+        },
+        employeeActor,
+      );
+      const [separate] =
+        await sql`SELECT status,chain_approvals,policy_snapshot FROM leave_requests WHERE id=${withSeparateHr}`;
+      assert.equal(separate.status, "Pending Line Manager");
+      assert.equal(separate.chain_approvals.length, 3);
+      assert.equal(
+        separate.policy_snapshot.specialRequest.excludedHrReviewerEmployeeId,
+        hrEmployeeId,
+      );
+      // Leave only the assigned supervisor in the HR pool for the duplicate case.
+      await sql`UPDATE users SET status='Suspended' WHERE organisation_id=${organisationId} AND id=${secondHrUserId}`;
+      const deduplicated = await createLeaveRequestInDatabase(
+        organisationId,
+        {
+          ...executiveInput(employeeId),
+          startDate: isoDate(specialExecutiveDay),
+          endDate: isoDate(specialExecutiveDay),
+          handoverContactId: colleagueEmployeeId,
+          specialRequestReason: "Verified urgent family appointment",
+        },
+        employeeActor,
+      );
+      const [routed] =
+        await sql`SELECT status,chain_approvals,record_version FROM leave_requests WHERE id=${deduplicated}`;
+      assert.equal(routed.status, "Pending HR");
+      assert.deepEqual(routed.chain_approvals, [
+        { role: "Country Manager", status: "Pending" },
+        { role: "HR", status: "Pending" },
+      ]);
+      const superAdmin = {
+        ...hrActor,
+        activeRole: "Super Admin" as const,
+        roles: ["HR", "Super Admin"] as const,
+        displayName: "Acting administrator",
+      };
+      await assert.rejects(
+        approveLeaveRequestInDatabase(
+          organisationId,
+          deduplicated,
+          superAdmin,
+          "approve",
+          "",
+          undefined,
+          { recordVersion: routed.record_version },
+        ),
+        /comment/,
+      );
+      const reason = "Recorded on behalf of the Country Manager";
+      await approveLeaveRequestInDatabase(
+        organisationId,
+        deduplicated,
+        superAdmin,
+        "approve",
+        reason,
+        undefined,
+        { recordVersion: routed.record_version },
+      );
+      const [recorded] =
+        await sql`SELECT status,chain_approvals FROM leave_requests WHERE id=${deduplicated}`;
+      assert.equal(recorded.status, "Pending HR");
+      assert.equal(recorded.chain_approvals[0].approvedBy, hrUserId);
+      assert.equal(recorded.chain_approvals[0].onBehalfOf.employeeId, colleagueEmployeeId);
+      assert.equal(recorded.chain_approvals[1].status, "Pending");
+      const [decisionAudit] =
+        await sql`SELECT actor_display_name,reason,after_summary FROM audit_events WHERE organisation_id=${organisationId} AND entity_id=${deduplicated} AND action='approve'`;
+      assert.equal(decisionAudit.actor_display_name, "Acting administrator");
+      assert.equal(decisionAudit.reason, reason);
+      assert.equal(decisionAudit.after_summary.onBehalfOf.employeeId, colleagueEmployeeId);
+      const profile = await listTrackedRequests(organisationId, superAdmin, {
+        scope: "organisation",
+        employeeId,
+        page: 1,
+        group: "Waiting",
+      });
+      assert.ok(profile.rows.some((row) => row.id === deduplicated));
+      assert.ok(profile.rows.every((row) => row.employeeId === employeeId));
+
+      {
+        // Book leave more than two months ahead without moving the current balance early.
+        const carryPolicy = randomUUID();
+        const sourceYear = Number(
+          new Intl.DateTimeFormat("en", { year: "numeric", timeZone: "Asia/Muscat" }).format(
+            new Date(),
+          ),
+        );
+        const nextYear = sourceYear + 1;
+        const applicant = actor(colleagueUserId, colleagueEmployeeId, "Employee");
+        await sql`UPDATE employees SET position_id=${positionId},line_manager_id=${managerEmployeeId},
+        employment_confirmation_status='Confirmed' WHERE id=${colleagueEmployeeId}`;
+        await sql`UPDATE app_settings SET leave_year_start='01-01', leave_year_end='12-31',
+        working_days=ARRAY[1,2,3,4,5],
+        additional_settings=jsonb_set(additional_settings-'annualCarryExpiryDates'-'annualCarryExpiryMonthDay','{leaveIncludesWeekends}', 'false')
+        WHERE organisation_id=${organisationId}`;
+        await sql`INSERT INTO leave_policies
+        (id,organisation_id,code,name,type,category,description,is_paid,base_entitlement_days,scope,accrual_mode,
+         carry_forward_limit,requires_attachment,requires_handover_contact,notice_rules,approval_chain,created_by,updated_by)
+        VALUES (${carryPolicy},${organisationId},'ADV','Advance Annual Leave','Annual','Statutory','Advance leave fixture',true,
+          30,'Annual','Upfront',8,false,true,
+          ${sql.json({ enabled: true, shortLeaveMaxDays: 5, shortLeaveNoticeDays: 14, longLeaveNoticeDays: 60 })},
+          ${sql.json(["Line Manager", "HR"])},${hrUserId},${hrUserId})`;
+        await sql`INSERT INTO leave_balances (organisation_id,employee_id,policy_id,leave_year,balance_days,created_by,updated_by)
+        VALUES (${organisationId},${colleagueEmployeeId},${carryPolicy},${sourceYear},10,${hrUserId},${hrUserId})`;
+        const firstMonday = new Date(Date.UTC(nextYear, 2, 10));
+        while (firstMonday.getUTCDay() !== 1) firstMonday.setUTCDate(firstMonday.getUTCDate() + 1);
+        const dates = (offset: number) => ({
+          startDate: isoDate(new Date(firstMonday.getTime() + offset * 86400000)),
+          endDate: isoDate(new Date(firstMonday.getTime() + (offset + 7) * 86400000)),
+        });
+        const quote = (offset = 0) => {
+          const { startDate, endDate } = dates(offset);
+          return quoteAnnualFundingForOwnRequest(
+            organisationId,
+            carryPolicy,
+            startDate,
+            endDate,
+            applicant,
+          );
+        };
+        const apply = (offset: number) =>
+          createLeaveRequestInDatabase(
+            organisationId,
+            {
+              ...dates(offset),
+              employeeId: colleagueEmployeeId,
+              policyId: carryPolicy,
+              reason: "Book eligible carryover before the next leave year",
+              handoverContactId: employeeId,
+            },
+            applicant,
+          );
+        await sql`UPDATE app_settings SET additional_settings=jsonb_set(additional_settings, '{annualCarryExpiryDates}',
+        ${sql.json({ [String(sourceYear)]: `${nextYear}-02-28` })}::jsonb) WHERE organisation_id=${organisationId}`;
+        assert.deepEqual(
+          (await quote()).advance,
+          { carry: 0, annual: 30 },
+          "Expired carry is not offered, but the next allowance is",
+        );
+        await sql`UPDATE app_settings SET additional_settings=additional_settings-'annualCarryExpiryDates'
+        WHERE organisation_id=${organisationId}`;
+        assert.deepEqual(await quote(), {
+          leaveYear: nextYear,
+          advance: { carry: 8, annual: 30 },
+          available: 38,
+        });
+        const advanceId = await apply(0);
+        const toCancel = await apply(14);
+        assert.deepEqual((await quote()).advance, { carry: 0, annual: 26 });
+        const [pending] = await sql`SELECT record_version FROM leave_requests WHERE id=${toCancel}`;
+        await assert.rejects(
+          cancelOwnPendingRequestInDatabase(
+            organisationId,
+            "Leave",
+            toCancel,
+            pending.record_version,
+            employeeActor,
+          ),
+        );
+        await approveLeaveRequestInDatabase(organisationId, toCancel, managerActor, "approve");
+        await assert.rejects(
+          cancelOwnPendingRequestInDatabase(
+            organisationId,
+            "Leave",
+            toCancel,
+            pending.record_version,
+            applicant,
+          ),
+          /changed/,
+        );
+        const [reviewed] =
+          await sql`SELECT record_version FROM leave_requests WHERE id=${toCancel}`;
+        assert.ok(
+          (await listTasksForActorInDatabase(organisationId, hrActor)).some(
+            (item) => item.sourceId === toCancel,
+          ),
+        );
+        await cancelOwnPendingRequestInDatabase(
+          organisationId,
+          "Leave",
+          toCancel,
+          reviewed.record_version,
+          applicant,
+        );
+        const cancelled = await listTrackedRequests(organisationId, applicant, {
+          scope: "my",
+          page: 1,
+          module: "Leave",
+          requestId: toCancel,
+          includeDetails: true,
+        });
+        assert.equal(cancelled.rows[0]?.status, "Cancelled");
+        assert.ok(
+          !(await listTasksForActorInDatabase(organisationId, hrActor)).some(
+            (item) => item.sourceId === toCancel,
+          ),
+        );
+        assert.equal(cancelled.rows[0]?.cancellationVersion, undefined);
+        assert.ok(cancelled.rows[0]?.events.some((item) => /cancelled/i.test(item.label)));
+        assert.deepEqual((await quote()).advance, { carry: 2, annual: 30 });
+        const booked =
+          await sql`SELECT status,policy_snapshot,working_days_requested FROM leave_requests WHERE id=${advanceId}`;
+        assert.equal(booked[0]?.status, "Pending Line Manager");
+        assert.equal(booked[0]?.policy_snapshot.specialRequest, undefined);
+        assert.equal(Number(booked[0]?.working_days_requested), 6);
+        await assert.rejects(
+          setEmployeeLeaveBalanceInDatabase(
+            organisationId,
+            {
+              employeeId: colleagueEmployeeId,
+              policyId: carryPolicy,
+              newValue: 5,
+              reason: "Try to spend reserved days",
+            },
+            hrActor,
+          ),
+          /reserved/,
+        );
+        await approveLeaveRequestInDatabase(organisationId, advanceId, managerActor, "approve");
+        await approveLeaveRequestInDatabase(organisationId, advanceId, hrActor, "approve");
+        const status = await sql`SELECT status FROM leave_requests WHERE id=${advanceId}`;
+        assert.equal(status[0]?.status, "Approved");
+        assert.deepEqual(
+          (
+            await sql`SELECT leave_year,balance_days FROM leave_balances WHERE policy_id=${carryPolicy}`
+          ).map((row) => [row.leave_year, Number(row.balance_days)]),
+          [[sourceYear, 10]],
+          "Approval does not open the next balance or deduct early",
+        );
+        const ledger = () =>
+          sql`SELECT days FROM leave_transactions WHERE reference_id=${advanceId} AND transaction_type='Approved Leave'`;
+        assert.equal((await ledger()).length, 0);
+        const { startDate: shortDate } = dates(35);
+        const cancelledBeforeRollover = await createLeaveRequestInDatabase(
+          organisationId,
+          {
+            employeeId: colleagueEmployeeId,
+            policyId: carryPolicy,
+            startDate: shortDate,
+            endDate: shortDate,
+            reason: "Reserve one more carryover day",
+            handoverContactId: employeeId,
+          },
+          applicant,
+        );
+        await approveLeaveRequestInDatabase(
+          organisationId,
+          cancelledBeforeRollover,
+          managerActor,
+          "approve",
+        );
+        await approveLeaveRequestInDatabase(
+          organisationId,
+          cancelledBeforeRollover,
+          hrActor,
+          "approve",
+        );
+        assert.equal((await quote(49)).available, 31);
+        await requestLeaveChangeInDatabase(
+          organisationId,
+          cancelledBeforeRollover,
+          { kind: "cancel", reason: "The plans have changed" },
+          applicant,
+        );
+        await approveLeaveRequestInDatabase(
+          organisationId,
+          cancelledBeforeRollover,
+          hrActor,
+          "approve",
+        );
+        assert.equal(
+          (await quote(49)).available,
+          32,
+          "Cancellation releases the advance reservation",
+        );
+        assert.equal(
+          (
+            await sql`SELECT id FROM leave_transactions WHERE reference_id=${cancelledBeforeRollover}`
+          ).length,
+          0,
+        );
+        // A second Annual policy isolates the case with no current-year balance at all.
+        const freshPolicy = randomUUID();
+        await sql`INSERT INTO leave_policies
+          (id,organisation_id,code,name,type,category,description,is_paid,base_entitlement_days,scope,accrual_mode,
+           carry_forward_limit,requires_attachment,requires_handover_contact,notice_rules,approval_chain,created_by,updated_by)
+          SELECT ${freshPolicy},organisation_id,'FRESH','Next-year allowance','Annual',category,description,true,6,scope,accrual_mode,
+            carry_forward_limit,requires_attachment,requires_handover_contact,notice_rules,approval_chain,created_by,updated_by
+          FROM leave_policies WHERE id=${carryPolicy}`;
+        await sql`INSERT INTO leave_balances (organisation_id,employee_id,policy_id,leave_year,balance_days,created_by,updated_by)
+          VALUES (${organisationId},${colleagueEmployeeId},${freshPolicy},${sourceYear},0,${hrUserId},${hrUserId})`;
+        const fundedFromNextYear = await createLeaveRequestInDatabase(
+          organisationId,
+          {
+            ...dates(63),
+            employeeId: colleagueEmployeeId,
+            policyId: freshPolicy,
+            reason: "Use next year's allocation",
+            handoverContactId: employeeId,
+          },
+          applicant,
+        );
+        await assert.rejects(
+          createLeaveRequestInDatabase(
+            organisationId,
+            {
+              ...dates(105),
+              employeeId: colleagueEmployeeId,
+              policyId: freshPolicy,
+              reason: "Same allocation already reserved",
+              handoverContactId: employeeId,
+            },
+            applicant,
+          ),
+          /Only 0 day/,
+        );
+        await approveLeaveRequestInDatabase(
+          organisationId,
+          fundedFromNextYear,
+          managerActor,
+          "approve",
+        );
+        await approveLeaveRequestInDatabase(organisationId, fundedFromNextYear, hrActor, "approve");
+        const [fresh] =
+          await sql`SELECT status,policy_snapshot FROM leave_requests WHERE id=${fundedFromNextYear}`;
+        assert.equal(fresh.status, "Approved");
+        assert.equal(fresh.policy_snapshot.advanceEntitlementYear, nextYear);
+        assert.equal(fresh.policy_snapshot.advanceCarryoverFromYear, undefined);
+        const noEarlyDebit =
+          await sql`SELECT leave_year,balance_days FROM leave_balances WHERE policy_id=${freshPolicy}`;
+        assert.deepEqual(
+          noEarlyDebit.map((row) => [row.leave_year, Number(row.balance_days)]),
+          [[sourceYear, 0]],
+        );
+        assert.ok(
+          await rolloverLeaveBalancesInDatabase(
+            organisationId,
+            nextYear,
+            hrActor,
+            colleagueEmployeeId,
+          ),
+        );
+        assert.deepEqual(
+          (await ledger()).map((row) => Number(row.days)),
+          [-6],
+        );
+        const [posted] =
+          await sql`SELECT balance_days FROM leave_balances WHERE policy_id=${carryPolicy} AND leave_year=${nextYear}`;
+        assert.equal(Number(posted?.balance_days), 32);
+        const [freshPosted] =
+          await sql`SELECT balance_days FROM leave_balances WHERE policy_id=${freshPolicy} AND leave_year=${nextYear}`;
+        assert.equal(Number(freshPosted?.balance_days), 0);
+        assert.equal(
+          await rolloverLeaveBalancesInDatabase(
+            organisationId,
+            nextYear,
+            hrActor,
+            colleagueEmployeeId,
+          ),
+          0,
+        );
+        assert.equal((await ledger()).length, 1, "Rollover cannot charge the approved leave twice");
+        await assert.rejects(
+          setEmployeeLeaveBalanceInDatabase(
+            organisationId,
+            {
+              employeeId: colleagueEmployeeId,
+              policyId: carryPolicy,
+              newValue: 7,
+              reason: "Try to reuse transferred days",
+            },
+            hrActor,
+          ),
+          /reserved/,
+        );
+        await requestLeaveChangeInDatabase(
+          organisationId,
+          advanceId,
+          { kind: "cancel", reason: "No longer travelling" },
+          applicant,
+        );
+        await approveLeaveRequestInDatabase(organisationId, advanceId, hrActor, "approve");
+        const [restored] =
+          await sql`SELECT balance_days FROM leave_balances WHERE policy_id=${carryPolicy} AND leave_year=${nextYear}`;
+        assert.equal(
+          Number(restored?.balance_days),
+          38,
+          "After rollover the cancellation restores the funded year once",
+        );
+      }
     } finally {
       await sql.end();
     }

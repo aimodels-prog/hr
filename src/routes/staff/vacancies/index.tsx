@@ -5,6 +5,7 @@ import { redactEmployee } from "@/lib/auth/redaction";
 import { VacancyService } from "@/lib/data/vacancy-service";
 import { EmployeeService } from "@/lib/data/employee-service";
 import { PageHeader } from "@/components/ui/page-header";
+import { ShortlistFoldersLink } from "@/components/recruitment/shortlist-folders-link";
 import { Card, CardContent } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import {
@@ -118,9 +119,12 @@ function VacanciesIndexRoute() {
           title="Job Vacancies"
           description="Publish, pause or close job adverts."
           actions={
-            <Button onClick={() => navigate({ to: "/staff/vacancies/new" })}>
-              <FilePlus2 className="mr-2 h-4 w-4" /> Add Job
-            </Button>
+            <>
+              <ShortlistFoldersLink />
+              <Button onClick={() => navigate({ to: "/staff/vacancies/new" })}>
+                <FilePlus2 className="mr-2 h-4 w-4" /> Add Job
+              </Button>
+            </>
           }
         />
 

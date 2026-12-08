@@ -3,6 +3,11 @@ import { randomUUID } from "node:crypto";
 import { test } from "node:test";
 
 import postgres from "postgres";
+import {
+  decideAttendanceCorrectionInDatabase,
+  requestAttendanceCorrectionInDatabase,
+  saveAttendanceRecordInDatabase,
+} from "../src/lib/db/repositories/attendance.repository.server.ts";
 
 import {
   createAttendanceConnectorPairingCode,
@@ -877,11 +882,130 @@ test(
       `;
       assert.equal(new Date(finishedDay.clock_out_at).toISOString(), afternoonAt.toISOString());
       const [newDay] = await sql`
-        SELECT clock_in_at,clock_out_at FROM attendance_records
+        SELECT id,clock_in_at,clock_out_at FROM attendance_records
         WHERE organisation_id=${organisationId} AND employee_id=${employeeId} AND date=${nextLocalDate}
       `;
       assert.equal(new Date(newDay.clock_in_at).toISOString(), afterMidnightAt.toISOString());
       assert.equal(newDay.clock_out_at, null);
+
+      const [beforeEdit] = await sql`
+        SELECT id, record_version FROM attendance_records
+        WHERE organisation_id=${organisationId} AND employee_id=${employeeId} AND date=${morningDate}
+      `;
+      const superAdmin = {
+        ...hrActor,
+        activeRole: "Super Admin" as const,
+        roles: ["Employee", "Super Admin"] as const,
+      };
+      const edit = {
+        recordId: String(beforeEdit?.id),
+        expectedVersion: Number(beforeEdit?.record_version),
+        employeeId,
+        date: morningDate,
+        clockIn: "08:00",
+        clockOut: "17:00",
+        breakMinutes: 60,
+        source: "Hardware Terminal" as const,
+      };
+      const editReason = "Verified the employee's departure time.";
+      await saveAttendanceRecordInDatabase(organisationId, edit, editReason, superAdmin);
+      await assert.rejects(
+        saveAttendanceRecordInDatabase(organisationId, edit, editReason, superAdmin),
+        /Attendance has changed/,
+      );
+      await ingestZktecoPunchBatch(organisationId, "front-door", {
+        serialNumber: "SN-TEST-001",
+        punches: [
+          {
+            externalEventId: "late-sync-after-admin-edit",
+            deviceUserId: "VIA-TERM-101",
+            occurredAt: new Date(afternoonAt.getTime() + 2 * 3_600_000).toISOString(),
+            status: 1,
+          },
+        ],
+      });
+      const [official] =
+        await sql`SELECT clock_in_at, clock_out_at, calculated_hours, status, source FROM attendance_records WHERE id=${edit.recordId}`;
+      const correctedClockOut = new Date(afternoonAt.getTime() + 3_600_000).toISOString();
+      assert.equal(new Date(official?.clock_in_at).toISOString(), morning.toISOString());
+      assert.equal(new Date(official?.clock_out_at).toISOString(), correctedClockOut);
+      assert.equal(Number(official?.calculated_hours), 8);
+      assert.equal(official?.status, "Corrected");
+      assert.equal(official?.source, "Manual Entry");
+      const punches =
+        await sql`SELECT occurred_at FROM attendance_punch_events WHERE attendance_record_id=${edit.recordId} ORDER BY occurred_at`;
+      assert.ok(
+        punches.some(
+          (punch) => new Date(punch.occurred_at).toISOString() === afternoonAt.toISOString(),
+        ),
+      );
+      assert.equal(punches.length, 4);
+      const [editAudit] =
+        await sql`SELECT actor_user_id, active_role, reason, before_summary, after_summary FROM audit_events WHERE entity_id=${edit.recordId} AND action='update'`;
+      assert.equal(editAudit?.active_role, "Super Admin");
+      assert.equal(editAudit?.actor_user_id, hrUserId);
+      assert.equal(editAudit?.reason, editReason);
+      assert.equal(
+        new Date(editAudit?.before_summary.clockOutAt).toISOString(),
+        afternoonAt.toISOString(),
+      );
+      assert.equal(new Date(editAudit?.after_summary.clockOutAt).toISOString(), correctedClockOut);
+
+      const employeeUserId = randomUUID();
+      await sql`INSERT INTO users (id,organisation_id,employee_id,display_name,workspace_email,status,created_by,updated_by)
+        VALUES (${employeeUserId},${organisationId},${employeeId},'Terminal Employee','via-term-101@via-int.com','Active',${hrUserId},${hrUserId})`;
+      const approvedMissingOut = await requestAttendanceCorrectionInDatabase(
+        organisationId,
+        {
+          attendanceRecordId: String(newDay.id),
+          proposedClockOut: "17:00",
+          explanation: "I forgot to clock out at the office.",
+        },
+        {
+          userId: employeeUserId,
+          employeeId,
+          displayName: "Terminal Employee",
+          activeRole: "Employee",
+          roles: ["Employee"],
+        },
+      );
+      await decideAttendanceCorrectionInDatabase(
+        organisationId,
+        approvedMissingOut,
+        "approve",
+        "Reviewed the missing clock-out.",
+        hrActor,
+        1,
+      );
+      const confirmed =
+        await sql`SELECT clock_in_at,clock_out_at,calculated_hours,record_version,status,source FROM attendance_records WHERE id=${String(newDay.id)}`;
+      assert.equal(confirmed[0]?.status, "Corrected");
+      assert.equal(confirmed[0]?.source, "Hardware Terminal");
+      assert.equal(
+        new Date(confirmed[0]?.clock_out_at).toISOString(),
+        `${nextLocalDate}T13:00:00.000Z`,
+      );
+      await ingestZktecoPunchBatch(organisationId, "front-door", {
+        serialNumber: "SN-TEST-001",
+        punches: [
+          {
+            externalEventId: "late-sync-after-hr-approval",
+            deviceUserId: "VIA-TERM-101",
+            occurredAt: `${nextLocalDate}T14:00:00.000Z`,
+            status: 1,
+          },
+        ],
+      });
+      const afterSync =
+        await sql`SELECT clock_in_at,clock_out_at,calculated_hours,record_version,status,source FROM attendance_records WHERE id=${String(newDay.id)}`;
+      assert.deepEqual(afterSync, confirmed);
+      const [lateEvidence] =
+        await sql`SELECT count(*)::int AS count FROM attendance_punch_events WHERE attendance_record_id=${String(newDay.id)} AND external_event_id='late-sync-after-hr-approval'`;
+      assert.equal(
+        lateEvidence?.count,
+        1,
+        "Late sync is kept as evidence, not as a new official time",
+      );
     } finally {
       await sql.end();
     }

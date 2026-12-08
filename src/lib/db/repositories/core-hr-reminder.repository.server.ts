@@ -122,7 +122,7 @@ export async function processCoreHrScheduledReminders(now = new Date()): Promise
           and(
             eq(employeeDocuments.organisationId, organisation.id),
             isNull(employeeDocuments.archivedAt),
-            inArray(employeeDocuments.status, ["Pending Verification", "Valid"]),
+            inArray(employeeDocuments.status, ["Pending Verification", "Valid", "On file"]),
           ),
         ),
     ]);

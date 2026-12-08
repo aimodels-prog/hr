@@ -1130,10 +1130,14 @@ export async function approvePayrollPeriodInDatabase(
   periodId: string,
   reason: string | undefined,
   actor: AuditActorContext,
+  expectedVersion?: number,
+  decision: "approve" | "return" = "approve",
 ) {
   requirePayroll(actor);
   if (role(actor) !== "Accounts")
     throw new Error("Only Finance (Accounts) can approve a prepared payroll period.");
+  if (decision === "return" && (reason?.trim().length ?? 0) < 5)
+    throw new Error("Explain what needs to be corrected before payroll is approved.");
   const db = getDatabaseClient();
   await db.transaction(async (tx) => {
     await tx.execute(
@@ -1144,8 +1148,10 @@ export async function approvePayrollPeriodInDatabase(
       .from(payrollPeriods)
       .where(and(eq(payrollPeriods.organisationId, org), eq(payrollPeriods.id, periodId)))
       .limit(1);
-    if (!period || period.status !== "Prepared")
-      throw new Error("Only a prepared payroll period can be approved.");
+    if (!period || period.archivedAt || period.status !== "Prepared")
+      throw new Error("Only a prepared payroll period can be reviewed.");
+    if (expectedVersion !== undefined && period.recordVersion !== expectedVersion)
+      throw new Error("This payroll period changed. Refresh and review it again.");
     if (!period.preparedBy)
       throw new Error("Recollect payroll inputs to identify the preparer before approval.");
     const [ownException] = await tx
@@ -1163,10 +1169,11 @@ export async function approvePayrollPeriodInDatabase(
       throw new Error(
         "A different Finance colleague must approve payroll; preparers and exception reviewers cannot approve their own work.",
       );
+    const status = decision === "approve" ? "Approved" : "Collecting Inputs";
     await tx
       .update(payrollPeriods)
       .set({
-        status: "Approved",
+        status,
         updatedAt: new Date(),
         updatedBy: actor.userId,
         recordVersion: sql`${payrollPeriods.recordVersion} + 1`,
@@ -1175,12 +1182,12 @@ export async function approvePayrollPeriodInDatabase(
     await tx.insert(auditEvents).values({
       organisationId: org,
       ...auditActor(actor),
-      action: "approve",
+      action: decision,
       module: "payroll",
       entityType: "payroll-period",
       entityId: periodId,
       beforeSummary: { status: "Prepared" },
-      afterSummary: { status: "Approved" },
+      afterSummary: { status },
       reason: reason?.trim() || "Approved the prepared payroll input",
       riskLevel: "Critical",
     } as typeof auditEvents.$inferInsert);

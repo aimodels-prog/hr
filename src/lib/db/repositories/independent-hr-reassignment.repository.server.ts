@@ -44,8 +44,6 @@ export async function listPendingIndependentHrReviewsInDatabase(
             (status IN ('Approved','Completed') AND details->'extension'->>'status'='Pending'))
       UNION ALL SELECT 'Time Away', id, status::text FROM time_away
         WHERE organisation_id=${organisationId}::uuid AND status='Pending HR' AND archived_at IS NULL
-      UNION ALL SELECT 'Document', id, status::text FROM employee_documents
-        WHERE organisation_id=${organisationId}::uuid AND status='Pending Verification' AND archived_at IS NULL
       UNION ALL SELECT 'Training Certificate', id, 'Pending HR' FROM training_records
         WHERE organisation_id=${organisationId}::uuid AND hr_verified=false
           AND rejected_at IS NULL AND archived_at IS NULL

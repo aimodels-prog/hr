@@ -1,5 +1,9 @@
 import type { AppTask } from "./task-service.ts";
 import type { Notification } from "./types.ts";
+import {
+  requestDetailModuleForTask,
+  TRAVEL_BOOKING_APPROVAL_PREFIX,
+} from "./request-detail-decision.ts";
 
 const FOCUSABLE_APPROVAL_PATHS = new Set([
   "/staff/leave-approvals",
@@ -15,7 +19,23 @@ const FOCUSABLE_APPROVAL_PATHS = new Set([
   "/staff/offers",
 ]);
 
-export function approvalActionUrl(task: Pick<AppTask, "actionUrl" | "sourceId">): string {
+export function approvalActionUrl(
+  task: Pick<AppTask, "actionUrl" | "sourceId"> &
+    Partial<Pick<AppTask, "id" | "sourceType" | "title">>,
+): string {
+  if (task.id && task.sourceType && task.title && /^[0-9a-f-]{36}$/i.test(task.sourceId)) {
+    const module = requestDetailModuleForTask({
+      id: task.id,
+      sourceType: task.sourceType,
+      title: task.title,
+    });
+    if (module) {
+      const booking = task.id.startsWith(TRAVEL_BOOKING_APPROVAL_PREFIX)
+        ? `#booking-${encodeURIComponent(task.id.slice(TRAVEL_BOOKING_APPROVAL_PREFIX.length))}`
+        : "";
+      return `/staff/request-detail/${encodeURIComponent(module)}/${task.sourceId}${booking}`;
+    }
+  }
   const [path, hash = ""] = task.actionUrl.split("#");
   if (!path || !FOCUSABLE_APPROVAL_PATHS.has(path)) return task.actionUrl;
   const params = new URLSearchParams(hash);

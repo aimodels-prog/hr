@@ -1,6 +1,12 @@
 import "@tanstack/react-start/server-only";
+import {
+  canUseSelfAttendanceException,
+  verifyDelegatedApproval,
+  type DelegatedApproval,
+} from "../../data/delegated-approval.ts";
+import { delegatedReviewer } from "./delegated-approval.repository.server.ts";
 import { officeCredits, applyOfficeCredits } from "./office-exception.repository.server.ts";
-import { recordedDailyHours } from "../../data/recorded-hours.ts";
+import { STANDARD_WORKDAY_HOURS } from "../../data/working-hours.ts";
 import {
   EFFECTIVE_LEAVE_STATUSES,
   isAbsenceLeave,
@@ -9,14 +15,19 @@ import {
 } from "../../data/approved-leave.ts";
 import { leaveDisplayType } from "../../data/leave-presentation.ts";
 import { correctionNeedsDirectHrReview } from "../../data/executive-reporting.ts";
+import { parseApprovalRoutingSettings } from "../../data/approval-routing-settings.ts";
 import { getApprovalRoutingSettingsInDatabase } from "./approval-routing.repository.server.ts";
 import {
   attendanceBreakMinutes,
-  flexibleOfficeSchedule,
+  flexibleAttendanceSchedule as flexibleOfficeSchedule,
   officeBreakWindow,
   VIA_OFFICE_SCHEDULE,
 } from "../../data/office-schedule.ts";
 import { getAttendanceTrackingPolicy } from "./attendance-tracking.repository.server.ts";
+import {
+  hasOfficialAttendanceTimes,
+  protectsAttendanceFromAutomation,
+} from "../../data/attendance-projection-policy.ts";
 import { isAttendanceTracked, readAttendanceTracking } from "../../data/attendance-tracking.ts";
 import { requireEmployeeSupervisor } from "./supervisor-access.repository.server.ts";
 import { enqueueMissingClockoutReminders } from "./missing-clockout.repository.server.ts";
@@ -168,6 +179,53 @@ function validateAttendanceAdminRow(input: AttendanceAdminRow): void {
     throw new Error("Attendance location is too long.");
 }
 
+type AttendanceTx = Parameters<
+  Parameters<ReturnType<typeof getDatabaseClient>["transaction"]>[0]
+>[0];
+
+async function lockAttendanceDate(
+  tx: AttendanceTx,
+  orgId: string,
+  employeeId: string,
+  date: string,
+) {
+  await tx.execute(
+    sql`SELECT pg_advisory_xact_lock(hashtextextended(${`${orgId}:${employeeId}:${date}`}, 0))`,
+  );
+}
+
+const sameAttendancePunch = (left: string | null, right: string | null) =>
+  left === null || right === null ? left === right : Date.parse(left) === Date.parse(right);
+
+function manualEditResolvesCorrection(
+  correction: typeof attendanceCorrections.$inferSelect,
+  before: Pick<typeof attendanceRecords.$inferSelect, "clockInAt" | "clockOutAt">,
+  after: Pick<typeof attendanceRecords.$inferSelect, "clockInAt" | "clockOutAt">,
+) {
+  const punches = [
+    {
+      requested: correction.proposedClockIn,
+      original: correction.originalClockIn,
+      before: before.clockInAt,
+      after: after.clockInAt,
+    },
+    {
+      requested: correction.proposedClockOut,
+      original: correction.originalClockOut,
+      before: before.clockOutAt,
+      after: after.clockOutAt,
+    },
+  ].filter(({ requested }) => requested !== null);
+  return (
+    punches.some(({ before, after }) => !sameAttendancePunch(before, after)) &&
+    punches.every(
+      ({ requested, original, after }) =>
+        after !== null &&
+        (sameAttendancePunch(after, requested) || !sameAttendancePunch(after, original)),
+    )
+  );
+}
+
 function attendanceMetrics(
   input: AttendanceAdminRow,
   policy: typeof attendancePolicies.$inferSelect | undefined,
@@ -225,7 +283,7 @@ function attendanceMetrics(
           const flex = flexibleOfficeSchedule(
             input.clockIn,
             input.clockOut,
-            Number(policy?.standardDailyHours ?? 8),
+            Number(policy?.standardDailyHours ?? STANDARD_WORKDAY_HOURS),
             policy,
           );
           return {
@@ -244,7 +302,7 @@ function attendanceMetrics(
 
 export async function saveAttendanceRecordInDatabase(
   organisationId: string,
-  input: AttendanceAdminRow & { recordId?: string },
+  input: AttendanceAdminRow & { recordId?: string; expectedVersion?: number },
   reason: string,
   actor: AuditActorContext,
 ): Promise<string> {
@@ -261,7 +319,10 @@ export async function saveAttendanceRecordInDatabase(
     if (!employee || ["Inactive", "Archived"].includes(employee.status))
       throw new Error("Select an active employee.");
     const [settings] = await tx
-      .select({ timezone: appSettings.timezone })
+      .select({
+        timezone: appSettings.timezone,
+        additionalSettings: appSettings.additionalSettings,
+      })
       .from(appSettings)
       .where(eq(appSettings.organisationId, organisationId))
       .limit(1);
@@ -270,7 +331,27 @@ export async function saveAttendanceRecordInDatabase(
       .from(attendancePolicies)
       .where(eq(attendancePolicies.organisationId, organisationId))
       .limit(1);
-    const metrics = attendanceMetrics(input, policy, settings?.timezone ?? "UTC");
+    const timezone = settings?.timezone ?? "UTC";
+    await lockAttendanceDate(tx, organisationId, input.employeeId, input.date);
+    // The review path locks the correction before attendance. Match that order.
+    const pendingCorrections =
+      actor.activeRole === "Super Admin" && actor.userId && input.recordId
+        ? await tx
+            .select()
+            .from(attendanceCorrections)
+            .where(
+              and(
+                eq(attendanceCorrections.organisationId, organisationId),
+                eq(attendanceCorrections.attendanceRecordId, input.recordId),
+                eq(attendanceCorrections.employeeId, input.employeeId),
+                inArray(attendanceCorrections.status, ["Pending Manager", "Pending HR"]),
+                isNull(attendanceCorrections.archivedAt),
+              ),
+            )
+            .orderBy(attendanceCorrections.id)
+            .for("update")
+        : [];
+    const metrics = attendanceMetrics(input, policy, timezone);
     const existingRows = await tx
       .select()
       .from(attendanceRecords)
@@ -287,38 +368,36 @@ export async function saveAttendanceRecordInDatabase(
       )
       .for("update");
     const existing = existingRows[0];
-    if (input.recordId && !existing) throw new Error("Attendance record was not found.");
+    if (input.recordId && (!existing || existing.archivedAt))
+      throw new Error("Attendance record was not found.");
     if (existing && !input.recordId)
       throw new Error("This employee already has an attendance record for the selected date.");
-    if (input.recordId) {
-      const [duplicate] = await tx
-        .select({ id: attendanceRecords.id })
-        .from(attendanceRecords)
-        .where(
-          and(
-            eq(attendanceRecords.organisationId, organisationId),
-            eq(attendanceRecords.employeeId, input.employeeId),
-            eq(attendanceRecords.date, input.date),
-            sql`${attendanceRecords.id} <> ${input.recordId}`,
-          ),
-        )
-        .limit(1);
-      if (duplicate)
-        throw new Error("This employee already has an attendance record for the selected date.");
-    }
+    if (existing && (existing.employeeId !== input.employeeId || existing.date !== input.date))
+      throw new Error("An attendance edit cannot change the employee or date.");
+    if (existing && input.expectedVersion !== existing.recordVersion)
+      throw new Error("Attendance has changed. Refresh and reopen the record before editing.");
+
+    const preserveUnchangedTime = (previous: string | null | undefined, next: string | null) =>
+      previous &&
+      next &&
+      new Date(previous).getTime() - new Date(next).getTime() >= 0 &&
+      new Date(previous).getTime() - new Date(next).getTime() < 60_000
+        ? previous
+        : next;
     const id = input.recordId ?? randomUUID();
     const values = {
       employeeId: input.employeeId,
       date: input.date,
       expectedClockIn: metrics.expectedIn,
       expectedClockOut: metrics.expectedOut,
-      clockInAt: metrics.clockInAt,
-      clockOutAt: metrics.clockOutAt,
+      clockInAt: preserveUnchangedTime(existing?.clockInAt, metrics.clockInAt),
+      clockOutAt: preserveUnchangedTime(existing?.clockOutAt, metrics.clockOutAt),
       breakMinutes: metrics.breakMinutes,
       location: input.location?.trim() || null,
-      source: input.source,
-      workMode: "Office",
-      status: metrics.status,
+      // A human edit is authoritative, even if the original record came from the terminal.
+      source: existing ? ("Manual Entry" as const) : input.source,
+      workMode: existing?.workMode ?? "Office",
+      status: existing && metrics.clockInAt ? ("Corrected" as const) : metrics.status,
       calculatedHours: metrics.calculatedHours,
       isLate: metrics.isLate,
       isEarlyDeparture: metrics.isEarlyDeparture,
@@ -337,6 +416,131 @@ export async function saveAttendanceRecordInDatabase(
         ...values,
         createdBy: actor.userId!,
       } as typeof attendanceRecords.$inferInsert);
+    const correction = pendingCorrections.length === 1 ? pendingCorrections[0] : undefined;
+    if (
+      correction &&
+      existing &&
+      actor.userId &&
+      manualEditResolvesCorrection(correction, existing, values)
+    ) {
+      const self =
+        actor.employeeId === correction.employeeId || actor.userId === correction.createdBy;
+      const selfException =
+        self &&
+        canUseSelfAttendanceException({
+          activeRole: actor.activeRole,
+          roles: actor.roles,
+          actorEmployeeId: actor.employeeId,
+          requestEmployeeId: correction.employeeId,
+          allowedEmployeeId: parseApprovalRoutingSettings(
+            settings?.additionalSettings["approvalRouting"],
+          ).selfAttendanceApproverEmployeeId,
+          hrStage: correction.status === "Pending HR",
+        });
+      if (!self || selfException) {
+        const now = new Date();
+        const note = `Handled by Super Admin during a manual attendance edit: ${reason.trim()}`;
+        await tx
+          .update(attendanceCorrections)
+          .set({
+            status: "Approved",
+            approvedClockIn: values.clockInAt,
+            approvedClockOut: values.clockOutAt,
+            hrReviewedAt: now.toISOString(),
+            hrReviewedBy: actor.userId,
+            hrNotes: note,
+            updatedAt: now,
+            updatedBy: actor.userId,
+            recordVersion: correction.recordVersion + 1,
+          })
+          .where(eq(attendanceCorrections.id, correction.id));
+        await tx.insert(auditEvents).values({
+          organisationId,
+          actorUserId: actor.userId,
+          actorEmployeeId: actor.employeeId,
+          actorDisplayName: actor.displayName,
+          activeRole: actor.activeRole,
+          actorRoles: actor.roles ?? [],
+          action: "approve",
+          module: "attendance",
+          entityType: "attendance-correction",
+          entityId: correction.id,
+          beforeSummary: {
+            status: correction.status,
+            recordVersion: correction.recordVersion,
+            requestedClockIn: correction.proposedClockIn,
+            requestedClockOut: correction.proposedClockOut,
+          },
+          afterSummary: {
+            status: "Approved",
+            decision: "approve",
+            method: "manual-attendance-edit",
+            attendanceRecordId: id,
+            recordVersion: correction.recordVersion + 1,
+            appliedClockIn: values.clockInAt,
+            appliedClockOut: values.clockOutAt,
+            ...(selfException ? { selfApprovalException: true } : {}),
+          },
+          reason: note,
+          riskLevel: "High",
+        });
+        const [recipient] = await tx
+          .select({ id: users.id })
+          .from(users)
+          .where(
+            and(
+              eq(users.organisationId, organisationId),
+              eq(users.employeeId, correction.employeeId),
+              eq(users.status, "Active"),
+              isNull(users.archivedAt),
+            ),
+          )
+          .limit(1);
+        if (recipient) {
+          const notice = {
+            title: "Attendance correction approved",
+            message: `${actor.displayName} updated your attendance and approved the correction. Open it to see the recorded times.`,
+            link: {
+              entityType: "attendance-correction",
+              entityId: correction.id,
+              path: `/staff/request-detail/Attendance%20corrections/${correction.id}`,
+            },
+            updatedBy: actor.userId,
+          };
+          // The status trigger already sent a generic receipt. Use its exact row so
+          // the employee sees one decision notification, with a link to the correction.
+          const [receipt] = await tx
+            .update(notifications)
+            .set({
+              ...notice,
+              updatedAt: now,
+              recordVersion: sql`${notifications.recordVersion} + 1`,
+            })
+            .where(
+              and(
+                eq(notifications.organisationId, organisationId),
+                eq(notifications.recipientUserId, recipient.id),
+                eq(notifications.type, "workflow.request_update"),
+                sql`${notifications.deduplicationKey} = 'workflow-status:attendance_corrections:' || ${correction.id}::text || ':' || txid_current() || ':Approved'`,
+              ),
+            )
+            .returning({ id: notifications.id });
+          if (!receipt)
+            await tx
+              .insert(notifications)
+              .values({
+                ...notice,
+                organisationId,
+                recipientUserId: recipient.id,
+                type: "attendance.correction",
+                priority: "Normal",
+                createdBy: actor.userId,
+                deduplicationKey: `attendance-correction-${correction.id}-manual-edit-approved`,
+              })
+              .onConflictDoNothing();
+        }
+      }
+    }
     await tx.insert(auditEvents).values({
       organisationId,
       actorUserId: actor.userId,
@@ -349,9 +553,25 @@ export async function saveAttendanceRecordInDatabase(
       entityType: "attendance-record",
       entityId: id,
       beforeSummary: existing
-        ? { employeeId: existing.employeeId, date: existing.date, status: existing.status }
+        ? {
+            employeeId: existing.employeeId,
+            date: existing.date,
+            status: existing.status,
+            clockInAt: existing.clockInAt,
+            clockOutAt: existing.clockOutAt,
+            calculatedHours: existing.calculatedHours,
+            source: existing.source,
+          }
         : undefined,
-      afterSummary: { employeeId: input.employeeId, date: input.date, status: metrics.status },
+      afterSummary: {
+        employeeId: input.employeeId,
+        date: input.date,
+        status: values.status,
+        clockInAt: values.clockInAt,
+        clockOutAt: values.clockOutAt,
+        calculatedHours: values.calculatedHours,
+        source: values.source,
+      },
       reason: reason.trim(),
       riskLevel: "High",
     } as typeof auditEvents.$inferInsert);
@@ -756,6 +976,11 @@ export async function captureAttendancePunchInDatabase(
       .for("update")
       .limit(1);
     const id = existing?.id ?? randomUUID();
+    const officialTimes = hasOfficialAttendanceTimes(existing);
+    if (officialTimes && !input.returnFromSiteVisit && !input.returnFromTimeAwayId)
+      throw new Error(
+        "This day's official attendance is already set. Ask HR if a time needs to change.",
+      );
     let confirmedTimeAwayId = input.returnFromTimeAwayId;
     if (input.returnFromTimeAwayId) {
       if (input.direction !== "in") throw new Error("A return to office must be a clock-in.");
@@ -779,7 +1004,7 @@ export async function captureAttendancePunchInDatabase(
         throw new Error("Confirm your return after the recorded departure time.");
       if (
         existing &&
-        (["Correction Pending", "Corrected"].includes(existing.status) ||
+        (protectsAttendanceFromAutomation(existing) ||
           !["Web", "Hardware Terminal", "Multiple Sources"].includes(existing.source))
       )
         throw new Error("This attendance record needs HR review before a return is added.");
@@ -894,7 +1119,7 @@ export async function captureAttendancePunchInDatabase(
           updatedBy: actor.userId,
         })
         .where(eq(siteVisitRequests.id, activeVisit.id));
-      if (existing?.source === "Site Visit Auto")
+      if (existing?.source === "Site Visit Auto" && !protectsAttendanceFromAutomation(existing))
         await tx
           .update(attendanceRecords)
           .set({ source: "Multiple Sources", updatedAt: new Date(), updatedBy: actor.userId })
@@ -903,7 +1128,10 @@ export async function captureAttendancePunchInDatabase(
     }
     if (
       input.direction === "in" &&
-      !((input.returnFromSiteVisit || input.returnFromTimeAwayId) && existing?.clockInAt)
+      !(
+        (input.returnFromSiteVisit || input.returnFromTimeAwayId) &&
+        (existing?.clockInAt || officialTimes)
+      )
     ) {
       if (existing?.clockInAt) throw new Error("You are already clocked in today.");
       const leave = await tx
@@ -963,7 +1191,7 @@ export async function captureAttendancePunchInDatabase(
             const flex = flexibleOfficeSchedule(
               zonedParts(at, settings?.timezone ?? "UTC").time,
               null,
-              Number(policy?.standardDailyHours ?? 8),
+              Number(policy?.standardDailyHours ?? STANDARD_WORKDAY_HOURS),
               policy,
             );
             return {
@@ -993,7 +1221,7 @@ export async function captureAttendancePunchInDatabase(
             const flex = flexibleOfficeSchedule(
               zonedParts(new Date(existing.clockInAt!), settings?.timezone ?? "UTC").time,
               zonedParts(at, settings?.timezone ?? "UTC").time,
-              Number(policy?.standardDailyHours ?? 8),
+              Number(policy?.standardDailyHours ?? STANDARD_WORKDAY_HOURS),
               policy,
             );
             return {
@@ -1118,11 +1346,13 @@ export async function requestAttendanceCorrectionInDatabase(
           ),
         )
         .limit(1);
+      if (record) await lockAttendanceDate(tx, organisationId, actor.employeeId!, record.date);
     } else {
       if (!input.employeeId || !input.date)
         throw new Error("The employee and missing attendance date are required.");
       if (input.employeeId !== actor.employeeId)
         throw new Error("Employees can request corrections only for their own attendance.");
+      await lockAttendanceDate(tx, organisationId, input.employeeId, input.date);
       // A completely missing record is still a full punch correction, not the HR-only shortcut.
       if (!independentReviewer && !managerlessExecutive)
         await requireEmployeeSupervisor(tx, organisationId, actor.employeeId!, true);
@@ -1470,6 +1700,7 @@ export async function decideAttendanceCorrectionInDatabase(
   actor: AuditActorContext,
   expectedVersion: number,
   approvedTimes: { clockIn?: string; clockOut?: string } = {},
+  override?: DelegatedApproval,
 ): Promise<void> {
   if (!Number.isSafeInteger(expectedVersion) || expectedVersion < 1)
     throw new Error("Refresh the correction before making a decision.");
@@ -1519,15 +1750,50 @@ export async function decideAttendanceCorrectionInDatabase(
       actor.activeRole === "HR" &&
       actor.employeeId === employee?.lineManagerId &&
       actor.employeeId !== correction.employeeId;
+    const selfAttendanceException =
+      !!override &&
+      !!actor.userId &&
+      decision === "approve" &&
+      hrStage &&
+      actor.activeRole === "Super Admin" &&
+      actor.employeeId === correction.employeeId &&
+      canUseSelfAttendanceException({
+        activeRole: actor.activeRole,
+        roles: actor.roles,
+        actorEmployeeId: actor.employeeId,
+        requestEmployeeId: correction.employeeId,
+        allowedEmployeeId: (await getApprovalRoutingSettingsInDatabase(organisationId, tx))
+          .selfAttendanceApproverEmployeeId,
+        hrStage,
+      });
+    const delegated = verifyDelegatedApproval({
+      role: actor.activeRole,
+      override,
+      comment: notes,
+      recordVersion: correction.recordVersion,
+      pending: managerStage || hrStage,
+      self: correction.employeeId === actor.employeeId || correction.createdBy === actor.userId,
+      selfAttendanceException,
+    });
+    const onBehalfOf = delegated
+      ? await delegatedReviewer(
+          tx,
+          organisationId,
+          managerStage ? "Line Manager" : "HR",
+          managerStage ? employee?.lineManagerId : assignedReviewer?.employeeId,
+          managerStage,
+        )
+      : undefined;
     if (
-      (managerStage &&
+      !delegated &&
+      ((managerStage &&
         !hrStandIn &&
         (actor.activeRole !== "Line Manager" || actor.employeeId !== employee?.lineManagerId)) ||
-      (hrStage && (assignedReviewer ? !independentReview : actor.activeRole !== "HR")) ||
-      (!managerStage && !hrStage)
+        (hrStage && (assignedReviewer ? !independentReview : actor.activeRole !== "HR")) ||
+        (!managerStage && !hrStage))
     )
       throw new Error("You are not the assigned correction approver.");
-    if (actor.employeeId === correction.employeeId)
+    if (actor.employeeId === correction.employeeId && !selfAttendanceException)
       throw new Error("You cannot approve your own attendance correction.");
     const timesAdjusted = Boolean(approvedTimes.clockIn || approvedTimes.clockOut);
     for (const value of [approvedTimes.clockIn, approvedTimes.clockOut]) {
@@ -1593,13 +1859,11 @@ export async function decideAttendanceCorrectionInDatabase(
         .limit(1);
       if (!record)
         throw new Error("The attendance record linked to this correction was not found.");
-      const samePunch = (left: string | null, right: string | null) =>
-        left === null || right === null ? left === right : Date.parse(left) === Date.parse(right);
       if (
         record.archivedAt ||
         record.employeeId !== correction.employeeId ||
-        !samePunch(record.clockInAt, correction.originalClockIn) ||
-        !samePunch(record.clockOutAt, correction.originalClockOut) ||
+        !sameAttendancePunch(record.clockInAt, correction.originalClockIn) ||
+        !sameAttendancePunch(record.clockOutAt, correction.originalClockOut) ||
         record.status !== correction.originalStatus
       ) {
         throw new Error(
@@ -1719,7 +1983,7 @@ export async function decideAttendanceCorrectionInDatabase(
                 const flex = flexibleOfficeSchedule(
                   localClockIn,
                   localClockOut,
-                  Number(policy?.standardDailyHours ?? 8),
+                  Number(policy?.standardDailyHours ?? STANDARD_WORKDAY_HOURS),
                   policy,
                 );
                 return {
@@ -1778,7 +2042,7 @@ export async function decideAttendanceCorrectionInDatabase(
             date: record.date,
             attendanceRecordId: record.id,
             observedWorkHours: Number(completed.calculatedHours),
-            expectedWorkHours: Number(policy?.standardDailyHours ?? 8),
+            expectedWorkHours: Number(policy?.standardDailyHours ?? STANDARD_WORKDAY_HOURS),
             explicitOut: false,
             hrApprovedCorrection: true,
           });
@@ -1805,6 +2069,8 @@ export async function decideAttendanceCorrectionInDatabase(
       afterSummary: {
         stage: correction.status,
         decision,
+        ...(onBehalfOf ? { onBehalfOf } : {}),
+        ...(selfAttendanceException ? { selfApprovalException: true } : {}),
         status:
           decision === "reject"
             ? "Rejected"
@@ -2406,6 +2672,8 @@ export async function decideSiteVisitInDatabase(
   decision: "approve" | "reject",
   notes: string | undefined,
   actor: AuditActorContext,
+  override?: DelegatedApproval,
+  expectedVersion?: number,
 ): Promise<void> {
   if (decision === "reject" && !notes?.trim())
     throw new Error("Explain why the site visit is rejected.");
@@ -2428,6 +2696,8 @@ export async function decideSiteVisitInDatabase(
       ["Approved", "Completed"].includes(visit.status);
     if (!visit || (visit.status !== "Pending HR" && !extensionReview))
       throw new Error("This site visit is no longer awaiting review.");
+    if (expectedVersion !== undefined && visit.recordVersion !== expectedVersion)
+      throw new Error("The visit changed. Refresh and review it again.");
     const independentReviewer = await assignedIndependentHrReviewer(
       organisationId,
       "Visit",
@@ -2435,17 +2705,50 @@ export async function decideSiteVisitInDatabase(
       visit.employeeId,
       tx,
     );
+    const selfAttendanceException =
+      !!override &&
+      !!actor.userId &&
+      decision === "approve" &&
+      visit.status === "Pending HR" &&
+      visit.details.extension?.status !== "Pending" &&
+      actor.activeRole === "Super Admin" &&
+      actor.employeeId === visit.employeeId &&
+      canUseSelfAttendanceException({
+        activeRole: actor.activeRole,
+        roles: actor.roles,
+        actorEmployeeId: actor.employeeId,
+        requestEmployeeId: visit.employeeId,
+        allowedEmployeeId: (await getApprovalRoutingSettingsInDatabase(organisationId, tx))
+          .selfAttendanceApproverEmployeeId,
+        hrStage: true,
+      });
+    const delegated = verifyDelegatedApproval({
+      role: actor.activeRole,
+      override,
+      comment: notes,
+      recordVersion: visit.recordVersion,
+      pending: true,
+      self: visit.employeeId === actor.employeeId || visit.createdBy === actor.userId,
+      selfAttendanceException,
+    });
+    const onBehalfOf = delegated
+      ? await delegatedReviewer(tx, organisationId, "HR", independentReviewer?.employeeId)
+      : undefined;
     if (independentReviewer) {
-      if (!actorIsIndependentHrReviewer(actor, visit.employeeId, independentReviewer))
+      if (!delegated && !actorIsIndependentHrReviewer(actor, visit.employeeId, independentReviewer))
         throw new Error("Only the assigned independent reviewer can decide this site visit.");
     } else {
-      if (await independentReviewerForHrEmployee(organisationId, visit.employeeId, tx))
+      if (
+        !selfAttendanceException &&
+        (await independentReviewerForHrEmployee(organisationId, visit.employeeId, tx))
+      )
         throw new Error(
           "This HR visit needs an independent reviewer assignment before a decision.",
         );
-      if (actor.activeRole !== "HR") throw new Error("Only HR can review site visits.");
+      if (!delegated && actor.activeRole !== "HR")
+        throw new Error("Only HR can review site visits.");
     }
-    if (visit.employeeId === actor.employeeId)
+    if (visit.employeeId === actor.employeeId && !selfAttendanceException)
       throw new Error("You cannot approve your own site visit.");
     await tx
       .update(siteVisitRequests)
@@ -2512,7 +2815,11 @@ export async function decideSiteVisitInDatabase(
       entityType: "site-visit",
       entityId: visitId,
       beforeSummary: { status: visit.status },
-      afterSummary: { status: decision === "approve" ? "Approved" : "Rejected" },
+      afterSummary: {
+        status: decision === "approve" ? "Approved" : "Rejected",
+        ...(onBehalfOf ? { onBehalfOf } : {}),
+        ...(selfAttendanceException ? { selfApprovalException: true } : {}),
+      },
       reason: notes?.trim() ?? "Site visit approved",
       riskLevel: "High",
     } as typeof auditEvents.$inferInsert);
@@ -2575,6 +2882,7 @@ export async function cancelSiteVisitInDatabase(
   visitId: string,
   reason: string,
   actor: AuditActorContext,
+  expectedPendingVersion?: number,
 ): Promise<void> {
   if (!actor.employeeId) throw new Error("A verified employee is required.");
   if (reason.trim().length < 5) throw new Error("Explain why the site visit is cancelled.");
@@ -2588,11 +2896,49 @@ export async function cancelSiteVisitInDatabase(
           eq(siteVisitRequests.organisationId, organisationId),
           eq(siteVisitRequests.id, visitId),
           eq(siteVisitRequests.employeeId, actor.employeeId!),
+          isNull(siteVisitRequests.archivedAt),
         ),
       )
       .for("update")
       .limit(1);
     if (!visit) throw new Error("Site visit request was not found.");
+    if (expectedPendingVersion !== undefined && visit.recordVersion !== expectedPendingVersion)
+      throw new Error("This request has changed. Refresh and try again.");
+    if (
+      expectedPendingVersion !== undefined &&
+      ["Approved", "Completed"].includes(visit.status) &&
+      visit.details.extension?.status === "Pending"
+    ) {
+      const { extension, ...details } = visit.details;
+      await tx
+        .update(siteVisitRequests)
+        .set({
+          details,
+          updatedAt: new Date(),
+          updatedBy: actor.userId,
+          recordVersion: visit.recordVersion + 1,
+        })
+        .where(eq(siteVisitRequests.id, visitId));
+      await tx.insert(auditEvents).values({
+        organisationId,
+        actorUserId: actor.userId,
+        actorEmployeeId: actor.employeeId,
+        actorDisplayName: actor.displayName,
+        activeRole: actor.activeRole,
+        actorRoles: actor.roles ?? [],
+        action: "extension-cancel",
+        module: "attendance",
+        entityType: "site-visit",
+        entityId: visitId,
+        beforeSummary: { status: "Extension Pending", extension },
+        afterSummary: { status: visit.status },
+        reason: "Withdrew the extension; the original visit is unchanged",
+        riskLevel: "Medium",
+      });
+      return;
+    }
+    if (expectedPendingVersion !== undefined && visit.status !== "Pending HR")
+      throw new Error("This request has changed. Refresh and try again.");
     if (visit.status !== "Pending HR" && visit.status !== "Approved")
       throw new Error("This site visit can no longer be cancelled.");
     const [office] = await tx
@@ -2618,10 +2964,15 @@ export async function cancelSiteVisitInDatabase(
       )
     )
       throw new Error("An approved site visit cannot be cancelled after it starts. Contact HR.");
+    const pendingExtension =
+      visit.details.extension?.status === "Pending" ? visit.details.extension : null;
+    const remainingDetails = { ...visit.details };
+    if (pendingExtension) delete remainingDetails.extension;
     await tx
       .update(siteVisitRequests)
       .set({
         status: "Cancelled",
+        ...(pendingExtension ? { details: remainingDetails } : {}),
         updatedAt: new Date(),
         updatedBy: actor.userId,
         recordVersion: sql`${siteVisitRequests.recordVersion} + 1`,
@@ -2638,7 +2989,10 @@ export async function cancelSiteVisitInDatabase(
       module: "attendance",
       entityType: "site-visit",
       entityId: visitId,
-      beforeSummary: { status: visit.status },
+      beforeSummary: {
+        status: visit.status,
+        ...(pendingExtension ? { extension: pendingExtension } : {}),
+      },
       afterSummary: { status: "Cancelled" },
       reason: reason.trim(),
       riskLevel: "Medium",
@@ -2831,20 +3185,8 @@ export async function getMyLiveAttendance(organisationId: string, actor: AuditAc
       ),
     );
   let targetMinutes = Math.round(
-    recordedDailyHours(
-      Number(policy?.standardDailyHours ?? settings?.hours ?? 8),
-      policy?.defaultBreakMinutes ?? 60,
-    ) * 60,
+    Number(policy?.standardDailyHours ?? settings?.hours ?? STANDARD_WORKDAY_HOURS) * 60,
   );
-  if (record?.source === "Site Visit Auto" && record.expectedClockIn && record.expectedClockOut) {
-    const minutes = (time: string) => {
-      const [h, m] = time.split(":").map(Number);
-      return h! * 60 + m!;
-    };
-    let span = minutes(record.expectedClockOut) - minutes(record.expectedClockIn);
-    if (span < 0) span += 1440;
-    targetMinutes = Math.max(0, span);
-  }
   const coveredLeave = approvedLeave.filter((leave) =>
     approvedLeaveSnapshotIncludesDate(leave.policySnapshot, date),
   );
@@ -2868,7 +3210,7 @@ export async function getMyLiveAttendance(organisationId: string, actor: AuditAc
       ? flexibleOfficeSchedule(
           zonedParts(new Date(record.clockInAt), timezone).time,
           null,
-          Number(policy?.standardDailyHours ?? settings?.hours ?? 8),
+          Number(policy?.standardDailyHours ?? settings?.hours ?? STANDARD_WORKDAY_HOURS),
           policy,
         )
       : null;
@@ -3334,8 +3676,7 @@ export async function processAttendanceScheduledWork(
           visit.origin === "Home" &&
           hasReturned &&
           record?.clockInAt &&
-          !["Corrected", "Correction Pending"].includes(record.status) &&
-          record.source !== "Manual Entry" &&
+          !protectsAttendanceFromAutomation(record) &&
           new Date(record.clockInAt) > start
         ) {
           // Keep raw office punches; the confirmed home-origin duty supplies the earlier duty start.
@@ -3373,8 +3714,7 @@ export async function processAttendanceScheduledWork(
         }
         if (
           record?.clockOutAt &&
-          !["Corrected", "Correction Pending"].includes(record.status) &&
-          record.source !== "Manual Entry" &&
+          !protectsAttendanceFromAutomation(record) &&
           visit.details.extension?.status === "Approved" &&
           !hasReturned &&
           new Date(record.clockOutAt) < closeAt
@@ -3445,6 +3785,7 @@ export async function processAttendanceScheduledWork(
         }
         if (
           record?.clockInAt &&
+          !protectsAttendanceFromAutomation(record) &&
           at >= closeAt &&
           closeAt >= start &&
           !record.clockOutAt &&

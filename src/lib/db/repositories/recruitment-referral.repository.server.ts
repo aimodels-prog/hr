@@ -126,6 +126,7 @@ export async function reviewEmployeeReferralInDatabase(
     reason: string;
   },
   actor: AuditActorContext,
+  expectedVersion?: number,
 ): Promise<{ candidateId: string; interviewRecommendationId?: string }> {
   assertRecruiter(actor);
   if (actor.activeRole !== "HR") throw new Error("Only HR can decide employee referrals.");
@@ -164,8 +165,10 @@ export async function reviewEmployeeReferralInDatabase(
         )
         .for("update")
         .limit(1);
-      if (!locked || locked.reviewStatus !== "Pending HR Review")
+      if (!locked || locked.archivedAt || locked.reviewStatus !== "Pending HR Review")
         throw new Error("This referral has already been reviewed.");
+      if (expectedVersion !== undefined && locked.recordVersion !== expectedVersion)
+        throw new Error("This referral changed. Refresh and review it again.");
       await tx
         .update(candidateRecommendations)
         .set({
@@ -330,8 +333,10 @@ export async function reviewEmployeeReferralInDatabase(
       )
       .for("update")
       .limit(1);
-    if (!locked || locked.reviewStatus !== "Pending HR Review")
+    if (!locked || locked.archivedAt || locked.reviewStatus !== "Pending HR Review")
       throw new Error("This referral has already been reviewed.");
+    if (expectedVersion !== undefined && locked.recordVersion !== expectedVersion)
+      throw new Error("This referral changed. Refresh and review it again.");
     const [currentVacancy] = await tx
       .select()
       .from(vacancies)

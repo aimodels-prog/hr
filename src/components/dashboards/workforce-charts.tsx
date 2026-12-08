@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { DashboardInfo, PulseStrip } from "./dashboard-kit";
 import { useQuery } from "@tanstack/react-query";
 import { Link, useLocation, useNavigate } from "@tanstack/react-router";
@@ -55,13 +55,27 @@ const donutColors = [
   "#78716c",
 ];
 const hours = (value: number) => value.toLocaleString(undefined, { maximumFractionDigits: 1 });
+const attendanceDetailAnchors = [
+  "attendance-performance",
+  "attendance-hours-breakdown",
+  "attendance-review-days",
+] as const;
+type AttendanceDetailAnchor = (typeof attendanceDetailAnchors)[number];
+const reviewDateLabel = new Intl.DateTimeFormat("en", {
+  day: "numeric",
+  month: "short",
+  year: "numeric",
+  timeZone: "UTC",
+});
 
 function Panel({
+  id,
   title,
   description,
   link,
   children,
 }: {
+  id?: string;
   title: string;
   description: string;
   link?: string;
@@ -69,7 +83,9 @@ function Panel({
 }) {
   return (
     <section
-      className="min-w-0 rounded-xl border border-border/70 bg-card p-5 sm:p-6"
+      id={id}
+      tabIndex={id ? -1 : undefined}
+      className="min-w-0 scroll-mt-24 rounded-xl border border-border/70 bg-card p-5 sm:p-6"
       style={{
         order:
           title === "Attendance trend" ||
@@ -406,6 +422,22 @@ export default function WorkforceCharts({
   const performanceRows = data
     ? attendancePerformanceRows(data.days, attendanceView, data.today.date)
     : [];
+  const reviewDays = data?.days.filter((day) => day.review > 0 || day.missing > 0) ?? [];
+  const attendanceDetailOpen = (attendanceDetailAnchors as readonly string[]).includes(
+    location.hash,
+  );
+  const attendanceDetail = (hash: AttendanceDetailAnchor) =>
+    profileId
+      ? { to: "." as const, search: true as const, hash }
+      : { to: "/staff/me/attendance" as const, search: { days }, hash };
+  const dashboardDataReady = Boolean(data);
+  useEffect(() => {
+    if (!dashboardDataReady || !attendanceDetailOpen) return;
+    // The chart is lazy-loaded; the router may have tried its hash before the section existed.
+    const target = document.getElementById(location.hash);
+    target?.focus({ preventScroll: true });
+    target?.scrollIntoView({ block: "start" });
+  }, [attendanceDetailOpen, dashboardDataReady, location.hash, days]);
   const label =
     scope === "self" ? "My working hours" : employeeId ? "Employee insights" : "HR insights";
   const detail = (section: string, fallback: string) =>
@@ -546,11 +578,13 @@ export default function WorkforceCharts({
                 : [
                     {
                       label: "Attendance completion",
+                      link: attendanceDetail("attendance-performance"),
                       value: performance?.percentage === null ? "—" : `${performance?.percentage}%`,
                       note: "Completed days; paid leave and remote work count",
                     },
                     {
                       label: "Credited / expected",
+                      link: attendanceDetail("attendance-hours-breakdown"),
                       value: performance?.target
                         ? `${hours(performance.credit)} / ${hours(performance.target)} h`
                         : "—",
@@ -558,11 +592,15 @@ export default function WorkforceCharts({
                     },
                     {
                       label: "Annual leave remaining",
+                      link: profileId
+                        ? { to: ".", search: true, hash: "section=leave" }
+                        : { to: "/staff/me/leave-balances" },
                       value: `${hours(data.priorities.annualLeave.reduce((sum, row) => sum + row.remaining, 0))} days`,
                       note: "Recorded leave-year balance",
                     },
                     {
                       label: "Days needing review",
+                      link: attendanceDetail("attendance-review-days"),
                       value: String(data.totals.review + data.totals.missing),
                       note: "Missing or incomplete records",
                     },
@@ -586,9 +624,66 @@ export default function WorkforceCharts({
               </DashboardInfo>
             </div>
           )}
+          {(scope === "self" || employeeId) && location.hash === "attendance-review-days" && (
+            <section
+              id="attendance-review-days"
+              tabIndex={-1}
+              aria-labelledby="attendance-review-title"
+              className="scroll-mt-24 rounded-xl border border-border/70 bg-card p-5 sm:p-6"
+            >
+              <h3 id="attendance-review-title" className="font-semibold">
+                Days needing review
+              </h3>
+              {reviewDays.length === 0 ? (
+                <p className="mt-2 text-sm text-muted-foreground">
+                  No days need review in this period.
+                </p>
+              ) : (
+                <ul className="mt-2 divide-y">
+                  {reviewDays.map((day) => {
+                    const label = reviewDateLabel.format(new Date(`${day.date}T12:00:00Z`));
+                    const status = day.review > 0 ? "Needs review" : "No attendance recorded";
+                    const content = (
+                      <>
+                        <span className="font-medium">{label}</span>
+                        <span className="text-muted-foreground">{status}</span>
+                      </>
+                    );
+                    const className =
+                      "flex flex-wrap items-center justify-between gap-x-3 rounded-md px-2 py-3 text-sm text-primary hover:bg-muted hover:underline focus-visible:outline focus-visible:outline-primary";
+                    return (
+                      <li key={day.date}>
+                        {profileId ? (
+                          <Link
+                            to="/staff/employees/$employeeId"
+                            params={{ employeeId: profileId }}
+                            search={{ days, from: day.date, until: day.date }}
+                            hash="section=attendance"
+                            className={className}
+                          >
+                            {content}
+                          </Link>
+                        ) : (
+                          <Link
+                            to="/staff/me/attendance"
+                            search={{ days, day: day.date }}
+                            hash="attendance-record"
+                            className={className}
+                          >
+                            {content}
+                          </Link>
+                        )}
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </section>
+          )}
           <div className="grid min-w-0 gap-5 xl:grid-cols-2" data-testid="primary-dashboard-charts">
             {(scope === "self" || employeeId) && (
               <Panel
+                id="attendance-performance"
                 title={scope === "self" ? "My attendance vs expected" : "Attendance vs expected"}
                 description="Attendance includes the scheduled break. Paid leave, approved remote work and duty count. Today is in progress."
                 link={detail(
@@ -645,6 +740,46 @@ export default function WorkforceCharts({
                     />
                   </BarChart>
                 </ChartContainer>
+                {location.hash === "attendance-hours-breakdown" && (
+                  <section
+                    id="attendance-hours-breakdown"
+                    tabIndex={-1}
+                    aria-labelledby="attendance-hours-title"
+                    className="mt-4 scroll-mt-24 border-t pt-4"
+                  >
+                    <h4 id="attendance-hours-title" className="font-semibold">
+                      Credited and expected hours
+                    </h4>
+                    <table className="mt-2 w-full text-sm tabular-nums">
+                      <thead className="text-muted-foreground">
+                        <tr>
+                          <th scope="col" className="py-2 text-left font-medium">
+                            Period
+                          </th>
+                          <th scope="col" className="px-2 py-2 text-right font-medium">
+                            Credited
+                          </th>
+                          <th scope="col" className="py-2 text-right font-medium">
+                            Expected
+                          </th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y">
+                        {performanceRows
+                          .filter((row) => row.key !== data.today.date)
+                          .map((row) => (
+                            <tr key={row.key}>
+                              <th scope="row" className="py-2 text-left font-medium">
+                                {row.label}
+                              </th>
+                              <td className="px-2 py-2 text-right">{hours(row.credit)} h</td>
+                              <td className="py-2 text-right">{hours(row.target)} h</td>
+                            </tr>
+                          ))}
+                      </tbody>
+                    </table>
+                  </section>
+                )}
                 {!performance?.target && (
                   <p className="mt-2 text-xs text-muted-foreground">
                     No scheduled attendance hours in this period.

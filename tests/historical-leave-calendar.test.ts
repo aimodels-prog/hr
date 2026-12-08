@@ -41,13 +41,13 @@ test("historical calendar keeps approved dates and original leave types, with re
   );
   const days = new Map(months[0]!.days.map((day) => [day.date, day]));
   assert.deepEqual(days.get("2025-10-13")!.events, [
-    { label: "Annual Leave", kind: "Leave", halfDay: false },
+    { label: "Annual Leave", category: "Annual", kind: "Leave", halfDay: false },
   ]);
   assert.deepEqual(days.get("2025-10-14")!.events, [
-    { label: "Sick Leave", kind: "Leave", halfDay: true },
+    { label: "Sick Leave", category: "Sick", kind: "Leave", halfDay: true },
   ]);
   assert.deepEqual(days.get("2025-10-15")!.events, [
-    { label: "Remote Work", kind: "Remote Work", halfDay: false },
+    { label: "Remote Work", category: "Remote", kind: "Remote Work", halfDay: false },
   ]);
   assert.deepEqual(days.get("2025-10-16")!.events, []);
   assert.deepEqual(days.get("2025-10-17")!.events, []);

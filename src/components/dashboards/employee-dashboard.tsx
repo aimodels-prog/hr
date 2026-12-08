@@ -1,5 +1,6 @@
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 import { Link } from "@tanstack/react-router";
+import { useQueryClient } from "@tanstack/react-query";
 import { LiveAttendanceCard } from "./live-attendance-card";
 import { DashboardCharts } from "./dashboard-charts";
 import { StaffDataBoundary } from "@/components/layout/staff-data-boundary";
@@ -32,6 +33,12 @@ import { TrainingService } from "@/lib/data/training-service";
 import type { Employee } from "@/lib/data/types";
 import { useCurrentUser } from "@/lib/auth";
 import {
+  OWN_TIMESHEET_SUMMARIES,
+  useOwnTimesheetSummaries,
+} from "@/components/timesheets/use-own-timesheet-summaries";
+import { useTimesheetReviewRefresh } from "@/components/timesheets/use-timesheet-review-refresh";
+import { Button } from "@/components/ui/button";
+import {
   AttentionQueue,
   DashboardPanel,
   type AttentionItem,
@@ -52,6 +59,12 @@ export function EmployeeDashboard({ employee, userId }: { employee: Employee; us
 function EmployeeDashboardDetails({ employee, userId }: { employee: Employee; userId: string }) {
   const currentUser = useCurrentUser();
   const actorContext = currentUser.getActorContext();
+  const queryClient = useQueryClient();
+  const [, setReviewRefresh] = useState(0);
+  useTimesheetReviewRefresh(actorContext, () => {
+    setReviewRefresh((value) => value + 1);
+    void queryClient.invalidateQueries({ queryKey: [OWN_TIMESHEET_SUMMARIES, currentUser.id] });
+  });
   const leaveService = useMemo(() => new LeaveService(), []);
   const tsService = useMemo(() => new TimesheetService(), []);
   const docService = useMemo(() => new DocumentService(), []);
@@ -92,9 +105,16 @@ function EmployeeDashboardDetails({ employee, userId }: { employee: Employee; us
   const currentTimesheet = currentPeriod
     ? employeeTimesheets.find((sheet) => sheet.periodId === currentPeriod.id)
     : undefined;
-  const currentTimesheetSummary = currentPeriod
-    ? tsService.getPeriodSummary(employee.id, currentPeriod, currentTimesheet)
-    : null;
+  const summaryQuery = useOwnTimesheetSummaries(currentPeriod ? [currentPeriod.id] : []);
+  const livePeriod = summaryQuery.data?.find((item) => item.periodId === currentPeriod?.id);
+  const currentTimesheetSummary =
+    livePeriod?.summary ??
+    (currentPeriod &&
+    currentTimesheet &&
+    (!livePeriod || livePeriod.status === currentTimesheet.status) &&
+    ["Approved", "Payroll Locked", "Corrected"].includes(currentTimesheet.status)
+      ? tsService.getPeriodSummary(employee.id, currentPeriod, currentTimesheet)
+      : undefined);
   const previousOpenPeriod = tsService
     .getPeriods()
     .filter(
@@ -292,7 +312,7 @@ function EmployeeDashboardDetails({ employee, userId }: { employee: Employee; us
         >
           {currentPeriod && currentTimesheetSummary ? (
             <>
-              <div className="grid gap-4 py-2 sm:grid-cols-3">
+              <div className="grid grid-cols-2 gap-4 py-2 sm:grid-cols-4">
                 {[
                   {
                     label: "Worked",
@@ -307,6 +327,11 @@ function EmployeeDashboardDetails({ employee, userId }: { employee: Employee; us
                   {
                     label: "Expected work",
                     value: currentTimesheetSummary.requiredWorkHours,
+                    tone: "text-foreground",
+                  },
+                  {
+                    label: "Credited total",
+                    value: currentTimesheetSummary.creditedHours,
                     tone: "text-foreground",
                   },
                 ].map((item) => (
@@ -334,6 +359,17 @@ function EmployeeDashboardDetails({ employee, userId }: { employee: Employee; us
                 </Link>
               </div>
             </>
+          ) : currentPeriod && summaryQuery.isError ? (
+            <div role="alert" className="flex items-center gap-3 text-sm">
+              Couldn’t load the latest hours.
+              <Button variant="outline" size="sm" onClick={() => void summaryQuery.refetch()}>
+                Retry
+              </Button>
+            </div>
+          ) : currentPeriod ? (
+            <div role="status" className="py-6 text-sm text-muted-foreground">
+              Loading hours…
+            </div>
           ) : (
             <div className="rounded-xl border border-dashed bg-background/70 px-4 py-7 text-sm text-muted-foreground">
               No timesheet is open for this month yet.

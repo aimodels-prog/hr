@@ -275,6 +275,13 @@ const navigation: NavGroup[] = [
         requiredPermission: "recruitment:view_candidates",
       },
       {
+        title: "Shortlist Folders",
+        url: "/staff/shortlist-folders",
+        keywords: "keep in view finalists candidate folders shortlisted saved applicants",
+        icon: FolderOpen,
+        requiredPermission: "recruitment:manage_candidates",
+      },
+      {
         title: "Incoming CVs",
         url: "/staff/candidates/intake",
         icon: FileSearch,

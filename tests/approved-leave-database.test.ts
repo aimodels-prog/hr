@@ -14,6 +14,7 @@ import {
 import { getMyLiveAttendance } from "../src/lib/db/repositories/attendance.repository.server.ts";
 import { missingClockoutCandidates } from "../src/lib/db/repositories/missing-clockout.repository.server.ts";
 import { getDatabaseClient } from "../src/lib/db/client.ts";
+import { getWeeklyRecognition } from "../src/lib/db/repositories/weekly-recognition.repository.server.ts";
 
 const url = process.env["VIA_HR_TEST_DATABASE_URL"]?.trim();
 if (url) process.env["DATABASE_URL"] = url;
@@ -321,6 +322,37 @@ test(
           .unresolvedCount,
         1,
       );
+
+      await sql`UPDATE app_settings SET standard_daily_hours=9, standard_weekly_hours=45,
+        additional_settings=jsonb_set(additional_settings,'{attendanceLeaderboard}',${sql.json({ enabled: true, hiddenEmployeeIds: [] })}::jsonb)
+        WHERE organisation_id=${org}`;
+      await sql`INSERT INTO public_holidays (organisation_id,name,code,holiday_date,location_id,created_by,updated_by)
+        VALUES (${org},'Office holiday','TEST-HOLIDAY','2026-10-06',${location},${hrUser},${hrUser})`;
+      await addLeave(half, "2026-10-08", "2026-10-08", true);
+      await sql`INSERT INTO attendance_records (organisation_id,employee_id,date,clock_in_at,clock_out_at,source,status,calculated_hours,work_mode,created_by,updated_by)
+        VALUES (${org},${half},'2026-10-05','2026-10-05T04:30:00Z','2026-10-05T09:30:00Z','Web','Present',5,'Office',${halfUser},${halfUser})`;
+      const fullLeaveBoard = await getWeeklyRecognition(
+        org,
+        { scope: "team", id: employee, hr: false, period: "week" },
+        at,
+      );
+      assert.equal(fullLeaveBoard.scope, "team");
+      if (fullLeaveBoard.scope === "team") {
+        assert.equal(fullLeaveBoard.leaderboard.own, null);
+        assert.equal(fullLeaveBoard.leaderboard.ownUnranked?.minutes, 27 * 60);
+        assert.equal(fullLeaveBoard.leaderboard.entries[0]?.minutes, 9.5 * 60);
+        assert.equal(fullLeaveBoard.leaderboard.entries[0]?.paidLeaveDurationMs, undefined);
+      }
+      const halfLeaveBoard = await getWeeklyRecognition(
+        org,
+        { scope: "team", id: half, hr: false, period: "week" },
+        at,
+      );
+      assert.equal(halfLeaveBoard.scope, "team");
+      if (halfLeaveBoard.scope === "team") {
+        assert.equal(halfLeaveBoard.leaderboard.own?.rank, 1);
+        assert.equal(halfLeaveBoard.leaderboard.own?.paidLeaveDurationMs, 4.5 * 60 * 60_000);
+      }
     } finally {
       await sql`UPDATE organisations SET is_active=false WHERE id=${org}`;
       await sql.end({ timeout: 5 });

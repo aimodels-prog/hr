@@ -31,6 +31,20 @@ export const REQUEST_GROUPS = [
   "In progress",
 ] as const;
 export type RequestGroup = (typeof REQUEST_GROUPS)[number];
+export const PROFILE_DECISION_MODULES = [
+  "Leave",
+  "Timesheets",
+  "Overtime",
+  "Attendance corrections",
+  "Time Away",
+  "Visits",
+  "Training",
+] as const;
+export type ProfileDecisionModule = (typeof PROFILE_DECISION_MODULES)[number];
+
+export function isProfileDecisionModule(module: string): module is ProfileDecisionModule {
+  return (PROFILE_DECISION_MODULES as readonly string[]).includes(module);
+}
 export const STATUS_GROUPS: Record<string, string[]> = {
   Returned: ["Returned", "Changes Requested", "Returned for Changes"],
   Draft: ["Draft"],
@@ -55,13 +69,16 @@ export const STATUS_GROUPS: Record<string, string[]> = {
     "Payroll Locked",
     "Locked",
     "Replaced",
+    "On file",
   ],
   Rejected: ["Rejected", "Declined", "Automatically Refused"],
 };
 export function requestGroup(status: string): Exclude<RequestGroup, "All"> {
   for (const [group, values] of Object.entries(STATUS_GROUPS))
     if (values.includes(status)) return group as Exclude<RequestGroup, "All">;
-  return /pending|awaiting/i.test(status) || status === "New" ? "Waiting" : "In progress";
+  return /pending|awaiting/i.test(status) || ["New", "Prepared"].includes(status)
+    ? "Waiting"
+    : "In progress";
 }
 export interface RequestEvent {
   label: string;
@@ -75,7 +92,17 @@ export interface RequestDecision {
   actorId?: string | undefined;
   actorName: string;
   role: string;
-  outcome: "Approved" | "Rejected" | "Returned" | "Reopened" | "Moderated" | "Locked" | "Closed";
+  method?: "manual-attendance-edit";
+  outcome:
+    | "Approved"
+    | "Rejected"
+    | "Returned"
+    | "Reopened"
+    | "Moderated"
+    | "Locked"
+    | "Closed"
+    | "Filed"
+    | "Cancelled";
   at: string;
   comment?: string | undefined;
   statusAfter?: string | undefined;
@@ -88,6 +115,13 @@ export interface RequestSubmission {
 }
 export function requestDecisionOutcome(action: string): RequestDecision["outcome"] {
   const name = action.toLowerCase();
+  if (name === "file-self-upload") return "Filed";
+  if (
+    ["withdraw", "cancel", "cancel-submission", "time-away-cancelled", "extension-cancel"].includes(
+      name,
+    )
+  )
+    return "Cancelled";
   return /reject|declin/.test(name)
     ? "Rejected"
     : /return|request-changes/.test(name)
@@ -119,9 +153,14 @@ export interface TrackedRequest {
   waitingForRole?: string;
   nextStep: string;
   approvedBy: string[];
+  correctedByName?: string;
   createdAt: string;
   updatedAt: string;
   actionUrl: string;
+  decisionVersion?: number;
+  cancellationVersion?: number;
+  cancellationKind?: "request" | "submission" | "change";
+  selfAttendanceApprovalAvailable?: boolean;
   events: RequestEvent[];
 }
 export interface RequestRow {
@@ -218,6 +257,9 @@ export function toTrackedRequest(
     }
     if (row.module === "Offers") waitingFor = text(meta["approver"]) ?? "HR review needed";
     if (row.module === "Objectives") waitingFor = manager;
+    if (row.module === "Payroll") waitingFor = "Finance";
+    if (row.module === "Documents" && meta["hasHrVerifier"] === false)
+      waitingFor = "Another HR reviewer";
     if (row.status === "Pending Super Admin") waitingFor = "HR";
     if (row.status === "Pending Super Admin Closure") waitingFor = "Finance";
     if (row.module === "Travel" && row.status === "Pending HR and Accounts") {
@@ -281,10 +323,10 @@ export function toTrackedRequest(
   const waitingForRole =
     group !== "Waiting"
       ? undefined
-      : row.manager_name && waitingFor === row.manager_name
-        ? "Line manager"
-        : text(meta["independentReviewerName"]) === waitingFor
-          ? "Independent reviewer"
+      : text(meta["independentReviewerName"]) === waitingFor
+        ? "Independent reviewer"
+        : row.manager_name && waitingFor === row.manager_name
+          ? "Line manager"
           : text(meta["countryManagerName"]) === waitingFor
             ? "Country Manager"
             : undefined;
@@ -321,7 +363,10 @@ export function toTrackedRequest(
     for (const decision of decisions) {
       if (!Number.isFinite(Date.parse(decision.at))) continue;
       events.push({
-        label: `${decision.actorName} (${decision.role}) ${decision.outcome.toLowerCase()}`,
+        label:
+          decision.method === "manual-attendance-edit" && decision.outcome === "Approved"
+            ? `Corrected and approved by ${decision.actorName} (${decision.role})`
+            : `${decision.actorName} (${decision.role}) ${decision.outcome.toLowerCase()}`,
         at: decision.at,
         ...(decision.comment ? { comment: decision.comment } : {}),
         ...(decision.statusAfter ? { statusAfter: decision.statusAfter } : {}),
@@ -377,8 +422,22 @@ export function toTrackedRequest(
       });
   }
   const latestDecisionByActor = new Map<string, RequestDecision>();
-  for (const decision of [...decisions].sort((a, b) => Date.parse(a.at) - Date.parse(b.at)))
+  const orderedDecisions = [...decisions].sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
+  const finalDecision = orderedDecisions.at(-1);
+  const correctedByName =
+    row.module === "Attendance corrections" &&
+    group === "Approved" &&
+    finalDecision?.outcome === "Approved" &&
+    finalDecision.method === "manual-attendance-edit"
+      ? finalDecision.actorName
+      : undefined;
+  for (const decision of orderedDecisions) {
+    if (row.module === "Timesheets" && decision.outcome === "Cancelled") {
+      latestDecisionByActor.clear();
+      continue;
+    }
     latestDecisionByActor.set(decision.actorId ?? decision.actorName, decision);
+  }
   const approvedBy = [...latestDecisionByActor.values()]
     .filter((decision) => decision.outcome === "Approved")
     .map((decision) => decision.actorName);
@@ -440,10 +499,29 @@ export function toTrackedRequest(
                 ? "Awaiting review"
                 : row.status,
     group,
+    ...(typeof meta["cancellationVersion"] === "number" && !archivedAt
+      ? {
+          cancellationVersion: meta["cancellationVersion"],
+          cancellationKind:
+            row.module === "Timesheets"
+              ? "submission"
+              : /^(Amendment|Cancellation|Extension) Pending/.test(row.status)
+                ? "change"
+                : "request",
+        }
+      : {}),
     waitingFor,
     ...(waitingForRole ? { waitingForRole } : {}),
     nextStep,
+    ...(group === "Waiting" &&
+    typeof meta["profileDecisionVersion"] === "number" &&
+    !meta["specialRequest"] &&
+    !meta["noticeException"] &&
+    (row.module !== "Leave" || ["Pending HR", "Pending Line Manager"].includes(row.status))
+      ? { decisionVersion: meta["profileDecisionVersion"] }
+      : {}),
     approvedBy: [...new Set(approvedBy)],
+    ...(correctedByName ? { correctedByName } : {}),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     actionUrl: row.action_url,
@@ -452,7 +530,7 @@ export function toTrackedRequest(
 }
 
 /** Only decision work, not reminders to attend a course, prepare payroll or submit a form. */
-export function isApprovalTask(task: AppTask): boolean {
+export function isApprovalTask(task: Pick<AppTask, "id" | "sourceType" | "title">): boolean {
   return (
     /^(leave-(manager|hr|country-manager)-|timesheet-(manager|hr)-|attendance-(manager|hr)-|time-away-hr-|overtime-(manager|hr)-|training-(manager|hr|verify)-|site-visit-hr-|travel-(manager|hr|accounts|close)-|travel-booking-accounts-|performance-(manager|hr)-|document-verify-|employment-hr-|offer-approval-|goal-manager-|referral-hr-|offboarding-(financial|legal|finalise)-|independent-hr-review-)/.test(
       task.id,

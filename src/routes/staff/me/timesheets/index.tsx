@@ -1,5 +1,6 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { PageHeader } from "@/components/ui/page-header";
 import { Card, CardContent } from "@/components/ui/card";
 import {
@@ -23,6 +24,12 @@ import {
 } from "@/lib/data/timesheet-day-display";
 import { isConfiguredTimesheetPeriod, timesheetPeriodLabel } from "@/lib/data/timesheet-periods";
 import { RequirePermission, useCurrentUser } from "@/lib/auth";
+import { useTimesheetReviewRefresh } from "@/components/timesheets/use-timesheet-review-refresh";
+import {
+  OWN_TIMESHEET_SUMMARIES,
+  TIMESHEET_SUMMARY_PAGE_SIZE,
+  useOwnTimesheetSummaries,
+} from "@/components/timesheets/use-own-timesheet-summaries";
 
 export const Route = createFileRoute("/staff/me/timesheets/")({
   component: TimesheetListRoute,
@@ -33,17 +40,25 @@ function TimesheetListRoute() {
   const tsService = useMemo(() => new TimesheetService(), []);
   const leaveService = useMemo(() => new LeaveService(), []);
   const settingsService = useMemo(() => new SettingsService(), []);
-
-  if (!currentUser?.employeeId) {
-    return <div>Employee profile required.</div>;
-  }
+  const queryClient = useQueryClient();
+  const [, setRefresh] = useState(0);
+  const [pageIndex, setPageIndex] = useState(0);
+  useTimesheetReviewRefresh(currentUser.getActorContext(), () => {
+    setRefresh((value) => value + 1);
+    void queryClient.invalidateQueries({ queryKey: [OWN_TIMESHEET_SUMMARIES, currentUser.id] });
+  });
 
   const settings = tsService.getSettings();
   const actor = currentUser.getActorContext();
+  const employeeId = currentUser.employeeId;
   const appSettings = settingsService.getAppSettingsSync();
   const workingDays = appSettings.workingDays;
-  const leaveRequests = leaveService.getLeaveRequestsForEmployee(currentUser.employeeId, actor);
-  const existingTimesheets = tsService.getTimesheetsForEmployee(currentUser.employeeId, actor);
+  const leaveRequests = employeeId
+    ? leaveService.getLeaveRequestsForEmployee(employeeId, actor)
+    : [];
+  const existingTimesheets = employeeId
+    ? tsService.getTimesheetsForEmployee(employeeId, actor)
+    : [];
   const timesheetByPeriodId = new Map(existingTimesheets.map((ts) => [ts.periodId, ts]));
   const periods = tsService
     .getPeriods()
@@ -56,31 +71,45 @@ function TimesheetListRoute() {
           settings.weeklyPeriodStartDay,
         ),
     );
-  const periodRows = periods
-    .map((period) => {
-      // The list remains read-only: opening the calendar creates an unopened period.
-      const existing = timesheetByPeriodId.get(period.id);
-      const timesheet =
-        existing ?? tsService.previewTimesheetSummary(currentUser.employeeId!, period);
-      if (!timesheet) return null;
-      const summary = tsService.getPeriodSummary(currentUser.employeeId!, period, existing);
-      const isUnder =
-        summary.workedHours < summary.requiredWorkHours &&
-        ["Draft", "Not Started", "Returned"].includes(timesheet.status);
-      const workTargetMet = meetsTimesheetWorkTarget(
-        summary.workedHours,
-        summary.requiredWorkHours,
-      );
-      const remoteWorkDays = countTimesheetRemoteWorkDays({
-        startDate: period.startDate,
-        endDate: period.endDate,
-        workingDays,
-        leaveRequests,
-        entries: "entries" in timesheet ? timesheet.entries : [],
-      });
-      return { period, timesheet, summary, isUnder, workTargetMet, remoteWorkDays };
-    })
-    .filter((row): row is NonNullable<typeof row> => row !== null);
+  const pageCount = Math.max(1, Math.ceil(periods.length / TIMESHEET_SUMMARY_PAGE_SIZE));
+  const page = Math.min(pageCount - 1, pageIndex);
+  const visiblePeriods = periods.slice(
+    page * TIMESHEET_SUMMARY_PAGE_SIZE,
+    (page + 1) * TIMESHEET_SUMMARY_PAGE_SIZE,
+  );
+  const summaryQuery = useOwnTimesheetSummaries(visiblePeriods.map((period) => period.id));
+  if (!employeeId) return <div>Employee profile required.</div>;
+  const summaries = new Map(summaryQuery.data?.map((row) => [row.periodId, row]));
+  const periodRows = visiblePeriods.map((period) => {
+    // The list remains read-only: opening the calendar creates an unopened period.
+    const existing = timesheetByPeriodId.get(period.id);
+    const live = summaries.get(period.id);
+    const status = live?.status ?? existing?.status ?? "Not Started";
+    const summary =
+      live?.summary ??
+      (existing &&
+      existing.status === status &&
+      ["Approved", "Payroll Locked", "Corrected"].includes(existing.status)
+        ? tsService.getPeriodSummary(employeeId, period, existing)
+        : undefined);
+    const isUnder = Boolean(
+      summary &&
+      summary.workedHours < summary.requiredWorkHours &&
+      ["Draft", "Not Started", "Returned"].includes(status),
+    );
+    const workTargetMet = Boolean(
+      summary && meetsTimesheetWorkTarget(summary.workedHours, summary.requiredWorkHours),
+    );
+    const remoteWorkDays = countTimesheetRemoteWorkDays({
+      startDate: period.startDate,
+      endDate: period.endDate,
+      workingDays,
+      leaveRequests,
+      entries: existing?.entries ?? [],
+    });
+    return { period, status, summary, isUnder, workTargetMet, remoteWorkDays };
+  });
+  const formatHours = (hours?: number) => (hours === undefined ? "—" : `${hours} h`);
 
   return (
     <RequirePermission permission="timesheet:view_self" resourceName="My Timesheets">
@@ -89,90 +118,95 @@ function TimesheetListRoute() {
           title="My Timesheets"
           description="Review actual work and leave. Extra hours are shown, not treated as overtime. Submit once per month."
         />
+        {summaryQuery.isError && !summaryQuery.data && (
+          <div role="alert" className="flex items-center gap-3 text-sm">
+            Couldn’t load the latest hours.
+            <Button variant="outline" size="sm" onClick={() => void summaryQuery.refetch()}>
+              Retry
+            </Button>
+          </div>
+        )}
 
         <section aria-label="Monthly timesheets" className="grid gap-3 sm:grid-cols-2 lg:hidden">
-          {periodRows.map(
-            ({ period, timesheet: ts, summary, isUnder, workTargetMet, remoteWorkDays }) => (
-              <Card key={period.id}>
-                <CardContent className="space-y-4 p-4">
-                  <div className="flex flex-wrap items-start justify-between gap-2">
-                    <div>
-                      <h2 className="font-semibold">{timesheetPeriodLabel(period)}</h2>
-                      {period.status === "Closed" && (
-                        <Badge variant="outline" className="mt-1">
-                          Closed
-                        </Badge>
-                      )}
-                    </div>
-                    <Badge
-                      variant={
-                        ts.status === "Approved" || ts.status === "Payroll Locked"
-                          ? "default"
-                          : ts.status === "Returned"
-                            ? "destructive"
-                            : "secondary"
-                      }
-                    >
-                      {ts.status}
-                    </Badge>
+          {periodRows.map(({ period, status, summary, isUnder, workTargetMet, remoteWorkDays }) => (
+            <Card key={period.id}>
+              <CardContent className="space-y-4 p-4">
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div>
+                    <h2 className="font-semibold">{timesheetPeriodLabel(period)}</h2>
+                    {period.status === "Closed" && (
+                      <Badge variant="outline" className="mt-1">
+                        Closed
+                      </Badge>
+                    )}
                   </div>
-                  <dl className="grid grid-cols-2 gap-3 rounded-lg bg-muted/30 p-3 text-sm">
-                    <div>
-                      <dt className="text-xs text-muted-foreground">Total worked</dt>
-                      <dd
-                        className={
-                          workTargetMet
-                            ? "font-semibold text-emerald-700 dark:text-emerald-300"
-                            : isUnder
-                              ? "font-semibold text-destructive"
-                              : "font-semibold"
-                        }
-                      >
-                        {summary.workedHours} h
-                      </dd>
-                    </div>
-                    <div>
-                      <dt className="text-xs text-muted-foreground">Required work</dt>
-                      <dd className="font-semibold">{summary.requiredWorkHours} h</dd>
-                    </div>
-                    <div>
-                      <dt className="text-xs text-muted-foreground">Paid leave</dt>
-                      <dd className="font-semibold">{summary.paidLeaveHours} h</dd>
-                    </div>
-                    <div>
-                      <dt className="text-xs text-muted-foreground">Credited total</dt>
-                      <dd className="font-semibold">{summary.creditedHours} h</dd>
-                    </div>
-                  </dl>
-                  {(remoteWorkDays > 0 || summary.unpaidLeaveHours > 0) && (
-                    <p className="text-xs text-muted-foreground">
-                      {remoteWorkDays > 0 &&
-                        `${remoteWorkDays} remote work ${remoteWorkDays === 1 ? "day" : "days"}`}
-                      {remoteWorkDays > 0 && summary.unpaidLeaveHours > 0 && " · "}
-                      {summary.unpaidLeaveHours > 0 &&
-                        `${summary.unpaidLeaveHours} h unpaid leave (0 credit)`}
-                    </p>
-                  )}
-                  <Button
-                    asChild
-                    size="sm"
-                    className="w-full"
+                  <Badge
                     variant={
-                      ["Draft", "Returned", "Not Started"].includes(ts.status)
+                      status === "Approved" || status === "Payroll Locked"
                         ? "default"
-                        : "outline"
+                        : status === "Returned"
+                          ? "destructive"
+                          : "secondary"
                     }
                   >
-                    <Link to="/staff/me/timesheets/$periodId" params={{ periodId: period.id }}>
-                      {["Draft", "Returned", "Not Started"].includes(ts.status)
-                        ? "Open calendar"
-                        : "View calendar"}
-                    </Link>
-                  </Button>
-                </CardContent>
-              </Card>
-            ),
-          )}
+                    {status}
+                  </Badge>
+                </div>
+                <dl className="grid grid-cols-2 gap-3 rounded-lg bg-muted/30 p-3 text-sm">
+                  <div>
+                    <dt className="text-xs text-muted-foreground">Total worked</dt>
+                    <dd
+                      className={
+                        workTargetMet
+                          ? "font-semibold text-emerald-700 dark:text-emerald-300"
+                          : isUnder
+                            ? "font-semibold text-destructive"
+                            : "font-semibold"
+                      }
+                    >
+                      {formatHours(summary?.workedHours)}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="text-xs text-muted-foreground">Required work</dt>
+                    <dd className="font-semibold">{formatHours(summary?.requiredWorkHours)}</dd>
+                  </div>
+                  <div>
+                    <dt className="text-xs text-muted-foreground">Paid leave</dt>
+                    <dd className="font-semibold">{formatHours(summary?.paidLeaveHours)}</dd>
+                  </div>
+                  <div>
+                    <dt className="text-xs text-muted-foreground">Credited total</dt>
+                    <dd className="font-semibold">{formatHours(summary?.creditedHours)}</dd>
+                  </div>
+                </dl>
+                {(remoteWorkDays > 0 || (summary?.unpaidLeaveHours ?? 0) > 0) && (
+                  <p className="text-xs text-muted-foreground">
+                    {remoteWorkDays > 0 &&
+                      `${remoteWorkDays} remote work ${remoteWorkDays === 1 ? "day" : "days"}`}
+                    {remoteWorkDays > 0 && summary && summary.unpaidLeaveHours > 0 && " · "}
+                    {summary &&
+                      summary.unpaidLeaveHours > 0 &&
+                      `${summary.unpaidLeaveHours} h unpaid leave (0 credit)`}
+                  </p>
+                )}
+                <Button
+                  asChild
+                  size="sm"
+                  className="w-full"
+                  variant={
+                    ["Draft", "Returned", "Not Started"].includes(status) ? "default" : "outline"
+                  }
+                >
+                  <Link to="/staff/me/timesheets/$periodId" params={{ periodId: period.id }}>
+                    {["Draft", "Returned", "Not Started"].includes(status)
+                      ? "Open calendar"
+                      : "View calendar"}
+                  </Link>
+                </Button>
+              </CardContent>
+            </Card>
+          ))}
           {periodRows.length === 0 && (
             <Card>
               <CardContent className="p-5 text-sm text-muted-foreground">
@@ -198,7 +232,7 @@ function TimesheetListRoute() {
               </TableHeader>
               <TableBody>
                 {periodRows.map(
-                  ({ period, timesheet: ts, summary, isUnder, workTargetMet, remoteWorkDays }) => {
+                  ({ period, status, summary, isUnder, workTargetMet, remoteWorkDays }) => {
                     return (
                       <TableRow key={period.id}>
                         <TableCell className="font-medium">
@@ -212,14 +246,14 @@ function TimesheetListRoute() {
                         <TableCell>
                           <Badge
                             variant={
-                              ts.status === "Approved" || ts.status === "Payroll Locked"
+                              status === "Approved" || status === "Payroll Locked"
                                 ? "default"
-                                : ts.status === "Returned"
+                                : status === "Returned"
                                   ? "destructive"
                                   : "secondary"
                             }
                           >
-                            {ts.status}
+                            {status}
                           </Badge>
                         </TableCell>
                         <TableCell>
@@ -232,7 +266,7 @@ function TimesheetListRoute() {
                                   : ""
                             }
                           >
-                            {summary.workedHours} h
+                            {formatHours(summary?.workedHours)}
                           </span>
                           {remoteWorkDays > 0 && (
                             <span className="block text-xs text-muted-foreground">
@@ -241,16 +275,18 @@ function TimesheetListRoute() {
                           )}
                         </TableCell>
                         <TableCell>
-                          {summary.paidLeaveHours} h
-                          {summary.unpaidLeaveHours > 0 && (
+                          {formatHours(summary?.paidLeaveHours)}
+                          {summary && summary.unpaidLeaveHours > 0 && (
                             <span className="block text-xs text-muted-foreground">
                               {summary.unpaidLeaveHours} h unpaid (0 credit)
                             </span>
                           )}
                         </TableCell>
-                        <TableCell className="font-medium">{summary.creditedHours} h</TableCell>
+                        <TableCell className="font-medium">
+                          {formatHours(summary?.creditedHours)}
+                        </TableCell>
                         <TableCell className="text-muted-foreground">
-                          {summary.requiredWorkHours} h
+                          {formatHours(summary?.requiredWorkHours)}
                         </TableCell>
                         <TableCell className="text-right">
                           <Link
@@ -259,17 +295,17 @@ function TimesheetListRoute() {
                           >
                             <Button
                               variant={
-                                ts.status === "Draft" ||
-                                ts.status === "Returned" ||
-                                ts.status === "Not Started"
+                                status === "Draft" ||
+                                status === "Returned" ||
+                                status === "Not Started"
                                   ? "default"
                                   : "outline"
                               }
                               size="sm"
                             >
-                              {ts.status === "Not Started"
+                              {status === "Not Started"
                                 ? "Open Calendar"
-                                : ts.status === "Draft" || ts.status === "Returned"
+                                : status === "Draft" || status === "Returned"
                                   ? "Open Calendar"
                                   : "View Calendar"}
                             </Button>
@@ -290,6 +326,26 @@ function TimesheetListRoute() {
             </Table>
           </CardContent>
         </Card>
+        {pageCount > 1 && (
+          <nav aria-label="Timesheet periods" className="flex items-center justify-end gap-2">
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={page === 0}
+              onClick={() => setPageIndex(page - 1)}
+            >
+              Newer periods
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={page + 1 >= pageCount}
+              onClick={() => setPageIndex(page + 1)}
+            >
+              Older periods
+            </Button>
+          </nav>
+        )}
         <HistoricalLeaveCalendar
           leaveRequests={leaveRequests}
           periods={periods}

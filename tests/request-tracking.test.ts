@@ -38,6 +38,67 @@ const base: RequestRow = {
   metadata: { manager: "Approved", hr: "Approved", finance: "Pending" },
 };
 
+test("a manual attendance approval shows who corrected it without changing the approval status", () => {
+  const row = { ...base, module: "Attendance corrections", status: "Approved", metadata: {} };
+  const tracked = toTrackedRequest(row, [
+    {
+      actorName: "Riccardo",
+      role: "Line Manager",
+      outcome: "Approved",
+      at: "2026-11-01T09:00:00.000Z",
+    },
+    {
+      actorName: "AI models",
+      role: "Super Admin",
+      outcome: "Approved",
+      method: "manual-attendance-edit",
+      at: "2026-11-02T09:00:00.000Z",
+    },
+  ]);
+  assert.equal(tracked.status, "Approved");
+  assert.equal(tracked.group, "Approved");
+  assert.equal(tracked.waitingFor, "No approval pending");
+  assert.equal(tracked.correctedByName, "AI models");
+  assert.ok(
+    tracked.events.some(
+      ({ label }) => label === "Corrected and approved by AI models (Super Admin)",
+    ),
+  );
+  const ordinary = toTrackedRequest(row, [
+    { actorName: "Roshana", role: "HR", outcome: "Approved", at: "2026-11-02T09:00:00.000Z" },
+  ]);
+  assert.equal(ordinary.correctedByName, undefined);
+});
+
+test("a withdrawn timesheet keeps its review history without counting it in the next submission", () => {
+  const tracked = toTrackedRequest(
+    {
+      ...base,
+      module: "Timesheets",
+      status: "Pending Manager",
+      metadata: { cancellationVersion: 5 },
+    },
+    [
+      {
+        actorName: "Riccardo",
+        role: "Line Manager",
+        outcome: "Approved",
+        at: "2026-11-01T09:00:00.000Z",
+      },
+      {
+        actorName: "Emmanuel",
+        role: "Employee",
+        outcome: "Cancelled",
+        at: "2026-11-02T09:00:00.000Z",
+        statusAfter: "Draft",
+      },
+    ],
+  );
+  assert.deepEqual(tracked.approvedBy, []);
+  assert.equal(tracked.cancellationKind, "submission");
+  assert.ok(tracked.events.some((entry) => entry.label.includes("Riccardo")));
+});
+
 test("the pending manager stage shows the person's name with the role separately", () => {
   const tracked = toTrackedRequest({
     ...base,

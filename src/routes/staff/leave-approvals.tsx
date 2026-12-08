@@ -37,16 +37,7 @@ export const Route = createFileRoute("/staff/leave-approvals")({
 
 function LeaveApprovalsRoute() {
   const currentUser = useCurrentUser();
-  if (currentUser.activeRole === "Super Admin")
-    return (
-      <main className="mx-auto max-w-[1280px] space-y-4 pb-10">
-        <h1 className="text-2xl font-bold tracking-tight">Leave Approvals</h1>
-        <p role="alert" className="rounded-xl border bg-card p-4 text-sm">
-          Super Admin can view request status, but cannot approve leave. Switch to your HR or Line
-          Manager role if you are assigned to review a request.
-        </p>
-      </main>
-    );
+  if (currentUser.activeRole === "Super Admin") return <LeaveApprovalsContent />;
 
   // The named Country Manager reviews special leave by identity, not by a general
   // manager or HR grant. The queue and decision endpoint both enforce that identity.
@@ -61,6 +52,7 @@ function LeaveApprovalsRoute() {
 
 function LeaveApprovalsContent() {
   const currentUser = useCurrentUser();
+  const delegated = currentUser.activeRole === "Super Admin";
   const location = useLocation();
   const focusedRequestId = focusedApprovalId(location.hash);
   const leaveService = useMemo(() => new LeaveService(), []);
@@ -90,12 +82,33 @@ function LeaveApprovalsContent() {
     Array<{ policyId: string; leaveYear: number; days: number }>
   >([]);
   const [remainingPay, setRemainingPay] = useState<"Paid" | "Unpaid" | "">("");
+  const [delegatedApproval, setDelegatedApproval] = useState<LeaveRequest | null>(null);
+  const [delegationComment, setDelegationComment] = useState("");
 
   const loadData = useCallback(() => {
     if (currentUser.activeRole === "Super Admin") {
-      setSpecialQueue([]);
-      setManagerQueue([]);
-      setAdminQueue([]);
+      const requests = leaveService
+        .getRequests(currentUser.getActorContext())
+        .filter((request) => !request.archivedAt && request.employeeId !== currentUser.employeeId);
+      const country = (request: LeaveRequest) =>
+        request.status === "Pending HR" &&
+        request.chainApprovals.some(
+          (step) => step.role === "Country Manager" && step.status === "Pending",
+        );
+      setSpecialQueue(requests.filter(country));
+      setManagerQueue(
+        requests.filter((request) =>
+          ["Pending Line Manager", "Amendment Pending Line Manager"].includes(request.status),
+        ),
+      );
+      setAdminQueue(
+        requests.filter(
+          (request) =>
+            ["Pending HR", "Amendment Pending HR", "Cancellation Pending"].includes(
+              request.status,
+            ) && !country(request),
+        ),
+      );
       return;
     }
     setSpecialQueue(
@@ -160,6 +173,8 @@ function LeaveApprovalsContent() {
               request.policySnapshot.specialRequest &&
               request.independentReviewerEmployeeId !== currentUser.employeeId &&
               (currentUser.activeRole !== "HR" ||
+                request.policySnapshot.specialRequest.excludedHrReviewerEmployeeId ===
+                  currentUser.employeeId ||
                 request.chainApprovals.some(
                   (step) => step.role === "Country Manager" && step.status === "Pending",
                 ))
@@ -199,6 +214,12 @@ function LeaveApprovalsContent() {
       setAllocationRequest(req);
       setAllocations([]);
       setRemainingPay("");
+      setDelegationComment("");
+      return;
+    }
+    if (delegated) {
+      setDelegationComment("");
+      setDelegatedApproval(req);
       return;
     }
     setDecidingRequestId(req.id);
@@ -228,15 +249,22 @@ function LeaveApprovalsContent() {
   };
 
   const handleSpecialFinalApproval = async () => {
-    if (!allocationRequest || !remainingPay || decidingRequestId) return;
+    if (
+      !allocationRequest ||
+      !remainingPay ||
+      decidingRequestId ||
+      (delegated && delegationComment.trim().length < 5)
+    )
+      return;
     setDecidingRequestId(allocationRequest.id);
     try {
       await leaveService.decideRequestAsync(
         allocationRequest.id,
         "approve",
-        undefined,
+        delegated ? delegationComment : undefined,
         currentUser.getActorContext(),
         { allocations, remainingPay },
+        delegated ? { recordVersion: allocationRequest.recordVersion } : undefined,
       );
       toast.success("Special leave approved and sent to Finance.");
       setAllocationRequest(null);
@@ -257,6 +285,8 @@ function LeaveApprovalsContent() {
         "decline",
         rejectReason,
         currentUser.getActorContext(),
+        undefined,
+        delegated ? { recordVersion: rejectDialog.request.recordVersion } : undefined,
       );
       toast.success("Leave request declined.");
       setRejectDialog({ open: false, request: null });
@@ -264,6 +294,34 @@ function LeaveApprovalsContent() {
       loadData();
     } catch (error: unknown) {
       toast.error(error instanceof Error ? error.message : "Failed to reject request");
+    } finally {
+      setDecidingRequestId(null);
+    }
+  };
+
+  const confirmDelegatedApproval = async () => {
+    if (
+      !delegated ||
+      !delegatedApproval ||
+      decidingRequestId ||
+      delegationComment.trim().length < 5
+    )
+      return;
+    setDecidingRequestId(delegatedApproval.id);
+    try {
+      await leaveService.decideRequestAsync(
+        delegatedApproval.id,
+        "approve",
+        delegationComment,
+        currentUser.getActorContext(),
+        undefined,
+        { recordVersion: delegatedApproval.recordVersion },
+      );
+      toast.success("Decision recorded under your name for the assigned approval step.");
+      setDelegatedApproval(null);
+      loadData();
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Could not record the decision.");
     } finally {
       setDecidingRequestId(null);
     }
@@ -553,7 +611,10 @@ function LeaveApprovalsContent() {
                           variant="outline"
                           className="text-destructive border-destructive/30 hover:bg-destructive hover:text-white"
                           disabled={Boolean(decidingRequestId)}
-                          onClick={() => setRejectDialog({ open: true, request: req })}
+                          onClick={() => {
+                            setRejectReason("");
+                            setRejectDialog({ open: true, request: req });
+                          }}
                         >
                           <X className="mr-2 h-4 w-4" /> Reject
                         </Button>
@@ -565,10 +626,12 @@ function LeaveApprovalsContent() {
                           <Check className="mr-2 h-4 w-4" />{" "}
                           {decidingRequestId === req.id
                             ? "Saving…"
-                            : (req.policySnapshot.noticeException || isSpecial) &&
-                                !req.pendingAmendment
-                              ? "Approve exception"
-                              : "Approve"}
+                            : delegated
+                              ? "Approve on behalf"
+                              : (req.policySnapshot.noticeException || isSpecial) &&
+                                  !req.pendingAmendment
+                                ? "Approve exception"
+                                : "Approve"}
                         </Button>
                       </div>
                     </div>
@@ -589,7 +652,9 @@ function LeaveApprovalsContent() {
         </p>
         <h1 className="mt-1 text-2xl font-bold tracking-tight sm:text-3xl">Leave Approvals</h1>
         <p className="mt-1 text-sm text-muted-foreground">
-          Review each request and make the next decision.
+          {delegated
+            ? "Decide on behalf of the assigned reviewer. Your name and comment are kept in the request history."
+            : "Review each request and make the next decision."}
         </p>
       </header>
 
@@ -650,7 +715,8 @@ function LeaveApprovalsContent() {
           {visibleManagerQueue.length > 0 && (
             <section aria-label="My team" className="space-y-3">
               <h2 className="flex items-center gap-2 text-base font-semibold">
-                My team <Badge variant="secondary">{visibleManagerQueue.length}</Badge>
+                {delegated ? "Supervisor stage" : "My team"}{" "}
+                <Badge variant="secondary">{visibleManagerQueue.length}</Badge>
               </h2>
               {renderQueue(visibleManagerQueue, canCompleteHrReview)}
             </section>
@@ -809,6 +875,18 @@ function LeaveApprovalsContent() {
                       </SelectContent>
                     </Select>
                   </div>
+                  {delegated && (
+                    <div className="space-y-2">
+                      <Label htmlFor="delegate-special-comment">Decision comment</Label>
+                      <Textarea
+                        id="delegate-special-comment"
+                        value={delegationComment}
+                        onChange={(event) => setDelegationComment(event.target.value)}
+                        maxLength={2000}
+                        placeholder="Why are you recording this decision on behalf of the assigned reviewer?"
+                      />
+                    </div>
+                  )}
                   <DialogFooter>
                     <Button variant="outline" onClick={() => setAllocationRequest(null)}>
                       Back
@@ -817,6 +895,7 @@ function LeaveApprovalsContent() {
                       disabled={
                         Boolean(decidingRequestId) ||
                         !remainingPay ||
+                        (delegated && delegationComment.trim().length < 5) ||
                         remaining < 0 ||
                         allocations.some(
                           (item) =>
@@ -839,6 +918,38 @@ function LeaveApprovalsContent() {
                 </div>
               );
             })()}
+        </DialogContent>
+      </Dialog>
+
+      <Dialog
+        open={Boolean(delegatedApproval)}
+        onOpenChange={(open) => !open && setDelegatedApproval(null)}
+      >
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Approve on behalf of the assigned reviewer</DialogTitle>
+          </DialogHeader>
+          <div className="space-y-2">
+            <Label htmlFor="delegated-approval-comment">Decision comment</Label>
+            <Textarea
+              id="delegated-approval-comment"
+              value={delegationComment}
+              onChange={(event) => setDelegationComment(event.target.value)}
+              maxLength={2000}
+              placeholder="Why are you recording this decision on their behalf?"
+            />
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setDelegatedApproval(null)}>
+              Cancel
+            </Button>
+            <Button
+              disabled={Boolean(decidingRequestId) || delegationComment.trim().length < 5}
+              onClick={() => void confirmDelegatedApproval()}
+            >
+              Confirm approval
+            </Button>
+          </DialogFooter>
         </DialogContent>
       </Dialog>
 
@@ -873,7 +984,9 @@ function LeaveApprovalsContent() {
             <Button
               variant="destructive"
               onClick={handleReject}
-              disabled={rejectReason.trim().length < 3 || Boolean(decidingRequestId)}
+              disabled={
+                rejectReason.trim().length < (delegated ? 5 : 3) || Boolean(decidingRequestId)
+              }
             >
               {decidingRequestId === rejectDialog.request?.id ? "Saving…" : "Confirm Rejection"}
             </Button>

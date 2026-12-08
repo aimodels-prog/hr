@@ -2,12 +2,12 @@
 export function reviewedEmployeeCurrentDetailsPolicy(
   table: string,
 ):
-  | { kind: "assigned"; module: "Document" | "Training Certificate" | "Employment Confirmation" }
+  | { kind: "assigned"; module: "Training Certificate" | "Employment Confirmation" }
   | { kind: "omit" }
   | { kind: "normal" } {
   switch (table) {
     case "employee_documents":
-      return { kind: "assigned", module: "Document" };
+      return { kind: "omit" };
     case "training_records":
       return { kind: "assigned", module: "Training Certificate" };
     case "employees":

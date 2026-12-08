@@ -19,6 +19,12 @@ import {
 
 import { CandidateKanban } from "@/components/candidates/candidate-kanban";
 import { CandidateRemarkInline } from "@/components/recruitment/candidate-remark-dialog";
+import {
+  CandidatePoolActionButtons,
+  CandidatePoolActionDialog,
+  type PoolActionTarget,
+} from "@/components/recruitment/candidate-pool-actions";
+import { ShortlistFoldersLink } from "@/components/recruitment/shortlist-folders-link";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 
 import {
@@ -92,6 +98,22 @@ function CandidatesIndex() {
   const [vacancyService] = useState(() => new VacancyService());
   const [empService] = useState(() => new EmployeeService());
   const [refreshKey, setRefreshKey] = useState(0);
+  const [poolAction, setPoolAction] = useState<PoolActionTarget | null>(null);
+  const renderPoolActions = (candidate: Candidate) =>
+    currentUser.can("recruitment:manage_candidates") &&
+    !candidate.doNotContact &&
+    !candidate.mergedIntoId &&
+    !["Archived", "Withdrawn", "Hired"].includes(candidate.stage) ? (
+      <CandidatePoolActionButtons
+        onAction={(action) =>
+          setPoolAction({
+            id: candidate.id,
+            name: `${candidate.firstName} ${candidate.lastName}`,
+            action,
+          })
+        }
+      />
+    ) : null;
 
   const candidatesWithApps = useMemo(
     () => candidateService.getDetailedCandidates(currentUser.getActorContext()),
@@ -428,6 +450,7 @@ function CandidatesIndex() {
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-3">
+          <ShortlistFoldersLink />
           <ToggleGroup
             type="single"
             value={viewMode}
@@ -722,6 +745,7 @@ function CandidatesIndex() {
             onStageChange={handleStageChange}
             onArchive={(c) => setArchiveTarget({ id: c.id, name: `${c.firstName} ${c.lastName}` })}
             canEditRemarks={currentUser.can("recruitment:manage_candidates")}
+            renderPoolActions={renderPoolActions}
             onRemarkSaved={async () => {
               await candidateService.hydrateCompatibilityCache(currentUser.getActorContext());
               setRefreshKey((key) => key + 1);
@@ -741,7 +765,10 @@ function CandidatesIndex() {
                 </div>
               ) : (
                 filteredCandidates.map((candidate) => (
-                  <article key={candidate.id} className="space-y-3 rounded-xl border p-4">
+                  <article
+                    key={candidate.id}
+                    className={`space-y-3 rounded-xl border p-4 ${candidate.firstViewedAt || candidate.applications.some((application) => application.firstCvOpenedAt) ? "border-primary/20 bg-primary/5" : ""}`}
+                  >
                     <div className="flex items-start justify-between gap-2">
                       <div className="min-w-0">
                         <Link
@@ -755,7 +782,13 @@ function CandidatesIndex() {
                           {candidate.currentTitle || "No title provided"}
                         </p>
                       </div>
-                      <Badge variant="secondary">{candidate.stage}</Badge>
+                      <div className="flex flex-wrap justify-end gap-1.5">
+                        <Badge variant="secondary">{candidate.stage}</Badge>
+                        {(candidate.firstViewedAt ||
+                          candidate.applications.some(
+                            (application) => application.firstCvOpenedAt,
+                          )) && <Badge variant="outline">Viewed</Badge>}
+                      </div>
                     </div>
                     <div className="flex flex-wrap gap-2 text-xs text-muted-foreground">
                       <span>{candidate.yearsOfExperience} years experience</span>
@@ -788,6 +821,7 @@ function CandidatesIndex() {
                         setRefreshKey((key) => key + 1);
                       }}
                     />
+                    {renderPoolActions(candidate)}
                     <div className="flex items-center justify-between gap-2 border-t pt-3">
                       <Button asChild size="sm">
                         <Link
@@ -846,6 +880,10 @@ function CandidatesIndex() {
                     </TableRow>
                   ) : (
                     filteredCandidates.map((candidate) => {
+                      const viewed = Boolean(
+                        candidate.firstViewedAt ||
+                        candidate.applications.some((application) => application.firstCvOpenedAt),
+                      );
                       const recentApp = [...candidate.applications].sort((a, b) =>
                         b.createdAt.localeCompare(a.createdAt),
                       )[0];
@@ -856,7 +894,7 @@ function CandidatesIndex() {
                       return (
                         <TableRow
                           key={candidate.id}
-                          className={`cursor-pointer hover:bg-muted/50 ${candidate.doNotContact ? "bg-red-500/5 hover:bg-red-500/10" : ""}`}
+                          className={`cursor-pointer hover:bg-muted/50 ${candidate.doNotContact ? "bg-red-500/5 hover:bg-red-500/10" : viewed ? "bg-primary/5 hover:bg-primary/10" : ""}`}
                           onClick={() => navigate({ to: `/staff/candidates/${candidate.id}` })}
                         >
                           <TableCell>
@@ -875,6 +913,7 @@ function CandidatesIndex() {
                                   >
                                     {candidate.firstName} {candidate.lastName}
                                   </Link>
+                                  {viewed && <Badge variant="outline">Viewed</Badge>}
                                   {selectedForInterview.has(candidate.id) && (
                                     <Badge variant="secondary">Selected for interview</Badge>
                                   )}
@@ -955,21 +994,24 @@ function CandidatesIndex() {
                             )}
                           </TableCell>
                           <TableCell className="text-right">
-                            {candidate.stage !== "Archived" && candidate.stage !== "Hired" && (
-                              <Button
-                                variant="ghost"
-                                size="sm"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  setArchiveTarget({
-                                    id: candidate.id,
-                                    name: `${candidate.firstName} ${candidate.lastName}`,
-                                  });
-                                }}
-                              >
-                                <Archive className="mr-1.5 h-3.5 w-3.5" /> Archive
-                              </Button>
-                            )}
+                            <div className="flex flex-wrap justify-end gap-1">
+                              {renderPoolActions(candidate)}
+                              {candidate.stage !== "Archived" && candidate.stage !== "Hired" && (
+                                <Button
+                                  variant="ghost"
+                                  size="sm"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setArchiveTarget({
+                                      id: candidate.id,
+                                      name: `${candidate.firstName} ${candidate.lastName}`,
+                                    });
+                                  }}
+                                >
+                                  <Archive className="mr-1.5 h-3.5 w-3.5" /> Archive
+                                </Button>
+                              )}
+                            </div>
                           </TableCell>
                         </TableRow>
                       );
@@ -982,6 +1024,19 @@ function CandidatesIndex() {
         )}
       </div>
 
+      {poolAction && (
+        <CandidatePoolActionDialog
+          key={`${poolAction.id}:${poolAction.action}`}
+          target={poolAction}
+          onClose={() => setPoolAction(null)}
+          onAdded={() => {
+            void candidateService
+              .hydrateCompatibilityCache(currentUser.getActorContext())
+              .then(() => setRefreshKey((key) => key + 1))
+              .catch(() => {});
+          }}
+        />
+      )}
       <AlertDialog open={!!archiveTarget} onOpenChange={(open) => !open && setArchiveTarget(null)}>
         <AlertDialogContent>
           <AlertDialogHeader>

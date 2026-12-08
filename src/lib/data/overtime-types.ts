@@ -7,6 +7,7 @@ export type OvertimeClaimStatus =
   | "Pending HR"
   | "Approved"
   | "Rejected"
+  | "Cancelled"
   | "Corrected";
 
 // Whether the employee wants this overtime paid, or converted to a Compensation Leave

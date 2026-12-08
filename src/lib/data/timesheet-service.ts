@@ -21,7 +21,8 @@ import { getMasterDataRepository, getProjectRepository } from "./master-data.ts"
 import type { ActorContext, User } from "./types.ts";
 import { LeaveService } from "./leave-service.ts";
 import { AttendanceService } from "./attendance-service.ts";
-import { recordedDailyHours, recordedWorkingHours } from "./recorded-hours.ts";
+import { timesheetAttendanceHours } from "./recorded-hours.ts";
+import { STANDARD_WORKDAY_HOURS, STANDARD_WORKWEEK_HOURS } from "./working-hours.ts";
 import { attendanceDayCredit } from "./attendance-day-credit.ts";
 import { siteVisitEffectiveEndTime } from "./site-visit.ts";
 import { EmployeeService } from "./employee-service.ts";
@@ -29,15 +30,16 @@ import { SettingsService, syncWorkingHoursCompatibilityCache } from "./settings-
 import { isApprovedRemoteWork, timesheetAbsences, organisationDate } from "./approved-leave.ts";
 import { isConfiguredTimesheetPeriod, timesheetPeriodsInRange } from "./timesheet-periods.ts";
 import { effectiveDailyWorkHours } from "./timesheet-work-hours.ts";
+import { summarizeTimesheetPeriod } from "./timesheet-period-summary.ts";
 
 const SETTINGS_COLLECTION = "timesheetSettings";
 
 const DEFAULT_SETTINGS: TimesheetSettings = {
   periodFrequency: "Monthly",
   weeklyPeriodStartDay: 1, // Monday
-  standardDailyHours: 8,
+  standardDailyHours: STANDARD_WORKDAY_HOURS,
   submissionDeadlineDays: 2,
-  overtimeThresholdWeekly: 40,
+  overtimeThresholdWeekly: STANDARD_WORKWEEK_HOURS,
   allowCopyPreviousWeek: true,
   payrollLockBehaviour: "Manual by HR",
   requireHrOvertimeVerification: true,
@@ -396,10 +398,7 @@ export class TimesheetService {
   }
 
   getRecordedDailyHours(settings = this.getSettings()): number {
-    return recordedDailyHours(
-      settings.standardDailyHours,
-      settings.recordedBreakMinutes ?? this.attendanceService.getPolicy().defaultBreakMinutes,
-    );
+    return settings.standardDailyHours;
   }
 
   saveSettings(settings: TimesheetSettings, context: ActorContext) {
@@ -745,15 +744,12 @@ export class TimesheetService {
         const policyCreditLimit = record?.officeExceptionLabel
           ? Math.max(0, settings.standardDailyHours - leaveHours - holidayHours)
           : undefined;
-        const recordedHours = recordedWorkingHours(record, policyCreditLimit);
+        const recordedHours = timesheetAttendanceHours(record, policyCreditLimit);
         const dutyCredit = attendanceDayCredit({
           actualWorkHours: recordedHours,
           standardDailyHours: Math.max(0, settings.standardDailyHours - leaveHours - holidayHours),
           clockIn: record?.clockIn,
           clockOut: record?.clockOut,
-          breakStart: this.attendanceService.getPolicy().breakStart,
-          breakMinutes:
-            record?.breakMinutes ?? this.attendanceService.getPolicy().defaultBreakMinutes,
           approvedIntervals: fullAbsence
             ? []
             : [
@@ -925,7 +921,9 @@ export class TimesheetService {
       endTime: string;
       treatment: string | null;
     }[] = [],
+    liveReconciliation?: TimesheetAttendanceReconciliation,
   ) {
+    if (liveReconciliation?.periodSummary) return liveReconciliation.periodSummary;
     const absence = timesheet ? null : this.absences(employeeId, period);
     const source: TimesheetWithEntries = timesheet ?? {
       id: `preview-${period.id}`,
@@ -941,47 +939,17 @@ export class TimesheetService {
       updatedBy: "",
       recordVersion: 0,
     };
-    const reconciliation = this.reconcileAttendance(source, approvedAway);
+    const reconciliation = liveReconciliation ?? this.reconcileAttendance(source, approvedAway);
     const workedHours = ["Approved", "Payroll Locked", "Corrected"].includes(source.status)
       ? source.totalHours
       : reconciliation.timesheetWorkHours;
-    const sum = (predicate: (entry: TimesheetEntry) => boolean) =>
-      Number(
-        source.entries
-          .filter(predicate)
-          .reduce((total, entry) => total + entry.total, 0)
-          .toFixed(2),
-      );
-    const paidLeaveHours = sum((entry) => Boolean(entry.isLeave && !entry.isUnpaidLeave));
-    const unpaidLeaveHours = sum((entry) => Boolean(entry.isLeave && entry.isUnpaidLeave));
-    const holidayHours = sum((entry) => Boolean(entry.isHoliday));
-    const dailyTarget = this.getSettings().standardDailyHours;
-    const creditedHours = reconciliation.days.length
-      ? Number(
-          reconciliation.days
-            .reduce((total, day) => {
-              const actual = day.timesheetWorkHours;
-              const absence =
-                Math.max(
-                  0,
-                  day.leaveHours -
-                    source.entries
-                      .filter((entry) => entry.isUnpaidLeave)
-                      .reduce((hours, entry) => hours + (entry.hours[day.date] ?? 0), 0),
-                ) + day.holidayHours;
-              return total + actual + Math.min(absence, Math.max(0, dailyTarget - actual));
-            }, 0)
-            .toFixed(2),
-        )
-      : Number((workedHours + paidLeaveHours + holidayHours).toFixed(2));
-    return {
+    return summarizeTimesheetPeriod(
+      reconciliation,
+      source.entries,
+      this.getSettings().standardDailyHours,
       workedHours,
-      paidLeaveHours,
-      unpaidLeaveHours,
-      holidayHours,
-      creditedHours,
-      requiredWorkHours: source.expectedHours,
-    };
+      liveReconciliation?.expectedWorkHours ?? source.expectedHours,
+    );
   }
 
   private absences(employeeId: string, period: TimesheetPeriod) {
@@ -1015,6 +983,11 @@ export class TimesheetService {
               holiday.name.includes(date),
           ),
         ),
+      ),
+      holidayCredits: new Map(
+        holidays
+          .filter((holiday) => holiday.date && holiday.creditedHours !== undefined)
+          .map((holiday) => [holiday.date!, holiday.creditedHours!]),
       ),
       leave: new LeaveService()
         .getAllRequests(SYSTEM_CONTEXT)

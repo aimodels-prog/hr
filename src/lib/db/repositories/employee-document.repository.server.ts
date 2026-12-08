@@ -5,6 +5,10 @@ import { completeMatchingOnboardingDocumentTasksInTransaction } from "./core-hr-
 import { validateDocumentAnswers, standardDocumentKeys } from "../../data/document-requirements.ts";
 import { assertHrDocumentWrite } from "../../data/hr-owned-fields.ts";
 import {
+  employeeDocumentIsCurrent,
+  employeeDocumentUploadStatus,
+} from "../../data/employee-document-filing.ts";
+import {
   validateVerifiedProfileIdentity,
   type VerifiedProfileIdentity,
 } from "../../data/profile-edit-policy.ts";
@@ -25,14 +29,7 @@ import {
   users,
 } from "../schema/employee.ts";
 import { auditEvents, notifications } from "../schema/system.ts";
-import { hrIndependentReviewAssignments } from "../schema/hr-independent-review.ts";
-import {
-  actorIsIndependentHrReviewer,
-  assignedIndependentHrReviewer,
-  assignIndependentHrReviewer,
-  employeeHasHrRole,
-  independentReviewerForHrEmployee,
-} from "./independent-hr-review.repository.server.ts";
+import { employeeHasHrRole } from "./independent-hr-review.repository.server.ts";
 import type { AuditActorContext } from "./master-data.repository.server.ts";
 
 const documentTypes = new Set<DocumentType>([
@@ -67,23 +64,6 @@ export async function listEmployeeDocumentsForActor(
   actor: AuditActorContext,
 ): Promise<EmployeeDocument[]> {
   const db = getDatabaseClient();
-  const assignedDocumentIds = new Set(
-    actor.activeRole === "Employee" && actor.employeeId
-      ? (
-          await db
-            .select({ id: hrIndependentReviewAssignments.requestId })
-            .from(hrIndependentReviewAssignments)
-            .where(
-              and(
-                eq(hrIndependentReviewAssignments.organisationId, organisationId),
-                eq(hrIndependentReviewAssignments.module, "Document"),
-                eq(hrIndependentReviewAssignments.reviewerEmployeeId, actor.employeeId),
-                isNull(hrIndependentReviewAssignments.archivedAt),
-              ),
-            )
-        ).map((assignment) => assignment.id)
-      : [],
-  );
   const rows = await db
     .select({ document: employeeDocuments, managerId: employees.lineManagerId })
     .from(employeeDocuments)
@@ -99,7 +79,6 @@ export async function listEmployeeDocumentsForActor(
     .filter(({ document, managerId }) => {
       if (actor.activeRole === "HR" || actor.activeRole === "Super Admin") return true;
       if (document.employeeId === actor.employeeId) return true;
-      if (assignedDocumentIds.has(document.id)) return true;
       if (
         ["visa", "work_permit"].includes(document.type) &&
         (!document.documentNumberEncrypted ||
@@ -162,6 +141,180 @@ export async function listEmployeeDocumentsForActor(
     }));
 }
 
+/** Only used after the server has confirmed HR access and the active approval task. */
+export async function resolveDocumentDecisionFields(
+  organisationId: string,
+  documentId: string,
+  version: number,
+): Promise<
+  | NonNullable<import("../../data/request-detail-decision.ts").RequestDetailDecision["document"]>
+  | undefined
+> {
+  const [document] = await getDatabaseClient()
+    .select()
+    .from(employeeDocuments)
+    .where(
+      and(
+        eq(employeeDocuments.organisationId, organisationId),
+        eq(employeeDocuments.id, documentId),
+        eq(employeeDocuments.status, "Pending Verification"),
+        eq(employeeDocuments.recordVersion, version),
+        isNull(employeeDocuments.archivedAt),
+        isNull(employeeDocuments.replacedById),
+      ),
+    )
+    .limit(1);
+  if (!document) return undefined;
+  const required = identityDocumentTypes.has(document.type) || !!document.dependantId;
+  const values: Record<string, string> = {
+    issuingAuthority: document.issuingAuthority ?? "",
+    issuingCountry: document.issuingCountry ?? "",
+    issueDate: document.issueDate ?? "",
+    expiryDate: document.expiryDate ?? "",
+    documentNumber: document.documentNumberEncrypted
+      ? decryptSensitiveJson<string>(document.documentNumberEncrypted)
+      : "",
+    ...(document.answersEncrypted
+      ? decryptSensitiveJson<Record<string, string>>(document.answersEncrypted)
+      : {}),
+  };
+  const fields =
+    document.requirementSnapshot?.fields ??
+    (required
+      ? [
+          { key: "documentNumber", label: "Document number", kind: "text" as const, required },
+          { key: "issuingAuthority", label: "Issuing authority", kind: "text" as const, required },
+          { key: "issueDate", label: "Issue date", kind: "date" as const, required },
+          { key: "expiryDate", label: "Expiry date", kind: "date" as const, required },
+        ]
+      : []);
+  return {
+    fileId: document.fileId,
+    configured: !!document.requirementSnapshot,
+    fields: fields.map(({ key, label, kind, required }) => ({
+      key,
+      label,
+      kind,
+      required,
+      value: values[key] ?? "",
+    })),
+  };
+}
+
+/** File older uploads only when the original uploader is the HR employee who owns them. */
+function ownPendingHrDocumentFilter(
+  organisationId: string,
+  employeeId: string,
+  userId: string,
+  documentId?: string,
+) {
+  return and(
+    eq(employeeDocuments.organisationId, organisationId),
+    eq(employeeDocuments.employeeId, employeeId),
+    eq(employeeDocuments.createdBy, userId),
+    eq(employeeDocuments.status, "Pending Verification"),
+    isNull(employeeDocuments.archivedAt),
+    isNull(employeeDocuments.dependantId),
+    isNull(employeeDocuments.replacesDocumentId),
+    isNull(employeeDocuments.replacedById),
+    documentId ? eq(employeeDocuments.id, documentId) : undefined,
+    sql`EXISTS (SELECT 1 FROM file_metadata f WHERE f.id = ${employeeDocuments.fileId}
+      AND f.organisation_id = ${organisationId} AND f.storage_status = 'Available'
+      AND f.archived_at IS NULL AND f.owner_entity_type = 'employee-document'
+      AND f.owner_entity_id = ${employeeDocuments.id})`,
+  );
+}
+
+export async function canFileOwnPendingHrDocument(
+  organisationId: string,
+  actor: AuditActorContext,
+  documentId: string,
+) {
+  if (actor.activeRole !== "HR" || !actor.employeeId || !actor.userId) return false;
+  return (
+    (
+      await getDatabaseClient()
+        .select({ id: employeeDocuments.id })
+        .from(employeeDocuments)
+        .where(
+          ownPendingHrDocumentFilter(organisationId, actor.employeeId, actor.userId, documentId),
+        )
+        .limit(1)
+    ).length > 0
+  );
+}
+
+export async function fileOwnPendingHrDocumentsInDatabase(
+  organisationId: string,
+  actor: AuditActorContext,
+  documentId?: string,
+) {
+  const { employeeId, userId } = actor;
+  if (!employeeId || !userId || actor.activeRole !== "HR")
+    throw new Error("Use your HR account to file your own earlier uploads.");
+  return getDatabaseClient().transaction(async (tx) => {
+    await tx.execute(
+      sql`SELECT pg_advisory_xact_lock(hashtext(${organisationId + ":documents:" + employeeId}))`,
+    );
+    if (!(await employeeHasHrRole(organisationId, employeeId, tx)))
+      throw new Error("Your HR access is no longer active.");
+    const records = await tx
+      .update(employeeDocuments)
+      .set({
+        status: "On file",
+        updatedBy: userId,
+        updatedAt: new Date(),
+        recordVersion: sql`${employeeDocuments.recordVersion} + 1`,
+      })
+      .where(ownPendingHrDocumentFilter(organisationId, employeeId, userId, documentId))
+      .returning({ id: employeeDocuments.id });
+    if (records.length) {
+      await tx
+        .update(notifications)
+        .set({
+          status: "Dismissed",
+          dismissedAt: new Date().toISOString(),
+          updatedAt: new Date(),
+          updatedBy: userId,
+          recordVersion: sql`${notifications.recordVersion} + 1`,
+        })
+        .where(
+          and(
+            eq(notifications.organisationId, organisationId),
+            eq(notifications.type, "employee-document.approval_required"),
+            eq(notifications.status, "Unread"),
+            sql`${notifications.link}->>'entityId' IN (${sql.join(
+              records.map(({ id }) => sql`${id}`),
+              sql`, `,
+            )})`,
+          ),
+        );
+      await tx.insert(auditEvents).values(
+        records.map(
+          ({ id }) =>
+            ({
+              organisationId,
+              actorUserId: userId,
+              actorEmployeeId: employeeId,
+              actorDisplayName: actor.displayName,
+              activeRole: "HR",
+              actorRoles: actor.roles ?? ["HR"],
+              action: "file-self-upload",
+              module: "core-hr",
+              entityType: "employee-document",
+              entityId: id,
+              beforeSummary: { status: "Pending Verification" },
+              afterSummary: { status: "On file" },
+              reason: "Filed an earlier self-upload without verification",
+              riskLevel: "High",
+            }) satisfies typeof auditEvents.$inferInsert,
+        ),
+      );
+    }
+    return records.length;
+  });
+}
+
 export async function decideEmployeeDocumentInDatabase(
   organisationId: string,
   documentId: string,
@@ -179,6 +332,7 @@ export async function decideEmployeeDocumentInDatabase(
     notes?: string;
     visibility?: "Public" | "Restricted";
   },
+  expectedVersion?: number,
 ): Promise<void> {
   if (decision === "reject" && (reason?.trim().length ?? 0) < 3) {
     throw new Error("Explain why the document is being rejected.");
@@ -215,24 +369,15 @@ export async function decideEmployeeDocumentInDatabase(
     if (
       !document ||
       document.archivedAt ||
+      document.replacedById ||
       (document.status !== "Pending Verification" && !isIdentityCorrection)
     ) {
       throw new Error("This document is not awaiting review.");
     }
-    const hrOwner = await employeeHasHrRole(organisationId, document.employeeId, tx);
-    const assignedReviewer = await assignedIndependentHrReviewer(
-      organisationId,
-      "Document",
-      document.id,
-      document.employeeId,
-      tx,
-    );
-    if (
-      hrOwner || assignedReviewer
-        ? !actorIsIndependentHrReviewer(actor, document.employeeId, assignedReviewer)
-        : actor.activeRole !== "HR"
-    )
-      throw new Error("Only the assigned independent reviewer or HR can review this document.");
+    if (expectedVersion !== undefined && document.recordVersion !== expectedVersion)
+      throw new Error("This document changed. Refresh and review it again.");
+    if (actor.activeRole !== "HR")
+      throw new Error("Only HR can verify or decline an employee document.");
     if (
       isIdentityCorrection &&
       Object.entries(verifiedDetails ?? {}).some(
@@ -473,7 +618,7 @@ export async function decideEmployeeDocumentInDatabase(
           isNull(users.archivedAt),
         ),
       );
-    const reviewerLabel = assignedReviewer ? `${actor.displayName} (independent reviewer)` : "HR";
+    const reviewerLabel = actor.displayName || "HR";
     for (const recipient of recipients)
       await tx
         .insert(notifications)
@@ -527,28 +672,9 @@ export async function readEmployeeDocumentInDatabase(
     )
     .limit(1);
   if (!row) throw new Error("Employee document not found.");
-  const assignedReview =
-    actor.activeRole === "Employee" &&
-    !!actor.employeeId &&
-    !!(
-      await db
-        .select({ id: hrIndependentReviewAssignments.id })
-        .from(hrIndependentReviewAssignments)
-        .where(
-          and(
-            eq(hrIndependentReviewAssignments.organisationId, organisationId),
-            eq(hrIndependentReviewAssignments.module, "Document"),
-            eq(hrIndependentReviewAssignments.requestId, row.document.id),
-            eq(hrIndependentReviewAssignments.reviewerEmployeeId, actor.employeeId),
-            isNull(hrIndependentReviewAssignments.archivedAt),
-          ),
-        )
-        .limit(1)
-    )[0];
   if (
     !["HR", "Super Admin"].includes(actor.activeRole) &&
     row.document.employeeId !== actor.employeeId &&
-    !assignedReview &&
     ["visa", "work_permit"].includes(row.document.type) &&
     (!row.document.documentNumberEncrypted ||
       !row.document.issueDate ||
@@ -560,7 +686,6 @@ export async function readEmployeeDocumentInDatabase(
     actor.activeRole === "HR" ||
     actor.activeRole === "Super Admin" ||
     row.document.employeeId === actor.employeeId ||
-    assignedReview ||
     (!row.document.dependantId &&
       actor.activeRole === "Accounts" &&
       row.document.type === "bank_evidence") ||
@@ -768,7 +893,7 @@ export async function uploadEmployeeDocumentToDatabase(
             eq(employeeDocuments.employeeId, input.employeeId),
             eq(employeeDocuments.type, input.type),
             isNull(employeeDocuments.archivedAt),
-            sql`${employeeDocuments.status} IN ('Valid', 'Pending Verification')`,
+            sql`${employeeDocuments.status} IN ('Valid', 'On file', 'Pending Verification')`,
             sql`${employeeDocuments.dependantId} IS NOT DISTINCT FROM ${input.dependantId ?? null}::uuid`,
             sql`${employeeDocuments.dependantDocumentKind} IS NOT DISTINCT FROM ${input.dependantDocumentKind ?? null}`,
             sql`${employeeDocuments.requirementSnapshot}->>'id' IS NOT DISTINCT FROM ${requirement?.id ?? null}`,
@@ -789,7 +914,7 @@ export async function uploadEmployeeDocumentToDatabase(
               eq(employeeDocuments.organisationId, organisationId),
               eq(employeeDocuments.employeeId, input.employeeId),
               isNull(employeeDocuments.archivedAt),
-              sql`${employeeDocuments.status} IN ('Valid','Pending Verification')`,
+              sql`${employeeDocuments.status} IN ('Valid','On file','Pending Verification')`,
               sql`(${employeeDocuments.requirementSnapshot}->>'id' = ${requirement.id} OR (${employeeDocuments.requirementSnapshot} IS NULL AND ${employeeDocuments.dependantId} IS NULL AND ${requirement.id === requirement.type} AND ${employeeDocuments.type} = ${requirement.type}))`,
             ),
           )
@@ -814,6 +939,14 @@ export async function uploadEmployeeDocumentToDatabase(
       if (!employee) throw new Error("Employee not found.");
       if (input.dependantId && !employee.dependants?.some((d) => d.id === input.dependantId))
         throw new Error("Save this dependant's details before uploading their documents.");
+      const status = employeeDocumentUploadStatus({
+        actorEmployeeId: actor.employeeId,
+        employeeId: input.employeeId,
+        actorIsHr:
+          actor.employeeId === input.employeeId &&
+          (await employeeHasHrRole(organisationId, input.employeeId, tx)),
+        dependantId: input.dependantId,
+      });
       await tx.insert(employeeDocuments).values({
         id: documentId,
         organisationId,
@@ -836,25 +969,10 @@ export async function uploadEmployeeDocumentToDatabase(
           !isHr || !!requirement || input.dependantId || input.type.startsWith("insurance_")
             ? "Restricted"
             : (input.visibility ?? "Restricted"),
-        status: "Pending Verification",
+        status,
         createdBy: actor.userId,
         updatedBy: actor.userId,
       } as typeof employeeDocuments.$inferInsert);
-      const independentReviewer = await independentReviewerForHrEmployee(
-        organisationId,
-        input.employeeId,
-        tx,
-      );
-      if (independentReviewer)
-        await assignIndependentHrReviewer(
-          organisationId,
-          "Document",
-          documentId,
-          input.employeeId,
-          independentReviewer.employeeId,
-          actor.userId,
-          tx,
-        );
       await tx.insert(documentVersions).values({
         id: randomUUID(),
         organisationId,
@@ -890,29 +1008,31 @@ export async function uploadEmployeeDocumentToDatabase(
           type: input.type,
           fileName: input.fileName,
           version: 1,
+          status,
         },
         reason: "Uploaded an employee document",
         riskLevel: "High",
       } as typeof auditEvents.$inferInsert);
-      const reviewers = independentReviewer
-        ? [{ id: independentReviewer.userId }]
-        : await tx
-            .selectDistinct({ id: users.id })
-            .from(users)
-            .innerJoin(
-              userRoles,
-              and(eq(userRoles.userId, users.id), eq(userRoles.organisationId, organisationId)),
-            )
-            .innerJoin(roles, eq(roles.id, userRoles.roleId))
-            .where(
-              and(
-                eq(users.organisationId, organisationId),
-                eq(users.status, "Active"),
-                isNull(users.archivedAt),
-                eq(roles.code, "HR"),
-                sql`${users.employeeId} <> ${input.employeeId}`,
-              ),
-            );
+      const reviewers =
+        status === "On file"
+          ? []
+          : await tx
+              .selectDistinct({ id: users.id })
+              .from(users)
+              .innerJoin(
+                userRoles,
+                and(eq(userRoles.userId, users.id), eq(userRoles.organisationId, organisationId)),
+              )
+              .innerJoin(roles, eq(roles.id, userRoles.roleId))
+              .where(
+                and(
+                  eq(users.organisationId, organisationId),
+                  eq(users.status, "Active"),
+                  isNull(users.archivedAt),
+                  eq(roles.code, "HR"),
+                  sql`${users.employeeId} <> ${input.employeeId}`,
+                ),
+              );
       for (const reviewer of reviewers)
         await tx
           .insert(notifications)
@@ -925,9 +1045,7 @@ export async function uploadEmployeeDocumentToDatabase(
             link: {
               entityType: "employee-document",
               entityId: documentId,
-              path: independentReviewer
-                ? `/staff/independent-record-reviews#review=${documentId}`
-                : employeeDocumentLink(input.employeeId, documentId),
+              path: `/staff/request-detail/Documents/${documentId}`,
             },
             deduplicationKey: `document-upload:${documentId}`,
             createdBy: actor.userId!,
@@ -1079,7 +1197,8 @@ export async function replaceEmployeeDocumentInDatabase(
         .limit(1);
       if (!old || old.archivedAt || old.status === "Replaced")
         throw new Error("This document has changed. Refresh and try again.");
-      const targetId = old.status === "Valid" ? old.id : (old.replacesDocumentId ?? old.id);
+      const oldIsCurrent = employeeDocumentIsCurrent(old.status);
+      const targetId = oldIsCurrent ? old.id : (old.replacesDocumentId ?? old.id);
       const [target] = await tx
         .select()
         .from(employeeDocuments)
@@ -1117,7 +1236,15 @@ export async function replaceEmployeeDocumentInDatabase(
         .from(documentVersions)
         .where(eq(documentVersions.documentId, documentId));
       const version = Number(latest?.version ?? 0) + 1;
-      if (old.status !== "Valid")
+      const status = employeeDocumentUploadStatus({
+        actorEmployeeId: actor.employeeId,
+        employeeId: old.employeeId,
+        actorIsHr:
+          actor.employeeId === old.employeeId &&
+          (await employeeHasHrRole(organisationId, old.employeeId, tx)),
+        dependantId: old.dependantId,
+      });
+      if (!oldIsCurrent)
         await tx
           .update(employeeDocuments)
           .set({
@@ -1150,26 +1277,11 @@ export async function replaceEmployeeDocumentInDatabase(
           !isHr || !!old.requirementSnapshot || old.dependantId || old.type.startsWith("insurance_")
             ? "Restricted"
             : (input.visibility ?? old.visibility),
-        status: "Pending Verification",
+        status,
         createdBy: actor.userId,
         updatedBy: actor.userId,
       } as typeof employeeDocuments.$inferInsert);
-      const independentReviewer = await independentReviewerForHrEmployee(
-        organisationId,
-        old.employeeId,
-        tx,
-      );
-      if (independentReviewer)
-        await assignIndependentHrReviewer(
-          organisationId,
-          "Document",
-          replacementId,
-          old.employeeId,
-          independentReviewer.employeeId,
-          actor.userId,
-          tx,
-        );
-      if (old.status !== "Valid")
+      if (!oldIsCurrent || status === "On file")
         await tx
           .update(employeeDocuments)
           .set({
@@ -1180,10 +1292,11 @@ export async function replaceEmployeeDocumentInDatabase(
             recordVersion: sql`${employeeDocuments.recordVersion} + 1`,
           })
           .where(eq(employeeDocuments.id, documentId));
-      if (target.status === "Replaced" && target.id !== old.id) {
+      if (target.id !== old.id && (target.status === "Replaced" || status === "On file")) {
         await tx
           .update(employeeDocuments)
           .set({
+            status: "Replaced",
             replacedById: replacementId,
             updatedAt: new Date(),
             updatedBy: actor.userId,
@@ -1200,25 +1313,26 @@ export async function replaceEmployeeDocumentInDatabase(
         createdBy: actor.userId,
         reason: input.reason.trim(),
       } as typeof documentVersions.$inferInsert);
-      const reviewers = independentReviewer
-        ? [{ id: independentReviewer.userId }]
-        : await tx
-            .selectDistinct({ id: users.id })
-            .from(users)
-            .innerJoin(
-              userRoles,
-              and(eq(userRoles.userId, users.id), eq(userRoles.organisationId, organisationId)),
-            )
-            .innerJoin(roles, eq(roles.id, userRoles.roleId))
-            .where(
-              and(
-                eq(users.organisationId, organisationId),
-                eq(users.status, "Active"),
-                isNull(users.archivedAt),
-                eq(roles.code, "HR"),
-                sql`${users.employeeId} <> ${old.employeeId}`,
-              ),
-            );
+      const reviewers =
+        status === "On file"
+          ? []
+          : await tx
+              .selectDistinct({ id: users.id })
+              .from(users)
+              .innerJoin(
+                userRoles,
+                and(eq(userRoles.userId, users.id), eq(userRoles.organisationId, organisationId)),
+              )
+              .innerJoin(roles, eq(roles.id, userRoles.roleId))
+              .where(
+                and(
+                  eq(users.organisationId, organisationId),
+                  eq(users.status, "Active"),
+                  isNull(users.archivedAt),
+                  eq(roles.code, "HR"),
+                  sql`${users.employeeId} <> ${old.employeeId}`,
+                ),
+              );
       for (const reviewer of reviewers)
         await tx
           .insert(notifications)
@@ -1232,9 +1346,7 @@ export async function replaceEmployeeDocumentInDatabase(
             link: {
               entityType: "employee-document",
               entityId: replacementId,
-              path: independentReviewer
-                ? `/staff/independent-record-reviews#review=${replacementId}`
-                : employeeDocumentLink(old.employeeId, replacementId),
+              path: `/staff/request-detail/Documents/${replacementId}`,
             },
             deduplicationKey: `document-replacement:${replacementId}`,
             createdBy: actor.userId!,
@@ -1252,7 +1364,7 @@ export async function replaceEmployeeDocumentInDatabase(
         module: "core-hr",
         entityType: "employee-document",
         entityId: documentId,
-        afterSummary: { replacementId, version },
+        afterSummary: { replacementId, version, status },
         reason: input.reason.trim(),
         riskLevel: "High",
       } as typeof auditEvents.$inferInsert);

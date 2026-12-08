@@ -134,8 +134,9 @@ export interface LeaveBalanceReport {
   taken: number;
   approvedFuture: number;
   pending: number;
+  reservedForNextYear?: number;
   available: number; // The official balance
-  projectedAvailable: number; // Available - pending
+  projectedAvailable: number; // Available - pending - reserved carryover
 }
 
 export type LeaveRequestStatus =
@@ -164,6 +165,7 @@ export interface LeaveAmendmentRequest {
   chainApprovals: Array<{
     role: string;
     approvedBy?: RecordId;
+    onBehalfOf?: { role: string; employeeId?: string; name?: string };
     /** Resolved by the server for viewers permitted to see this request. */
     approverName?: string;
     date?: string;
@@ -222,12 +224,17 @@ export interface LeaveRequest extends BaseRecord {
   chainApprovals: Array<{
     role: string;
     approvedBy?: RecordId;
+    onBehalfOf?: { role: string; employeeId?: string; name?: string };
     /** Resolved by the server for viewers permitted to see this request. */
     approverName?: string;
     date?: string;
     status: "Pending" | "Approved" | "Declined";
   }>;
   policySnapshot: {
+    /** Ordinary next-year leave funded by unused days reserved from the previous year. */
+    advanceCarryoverFromYear?: number;
+    advanceCarryoverDays?: number;
+    advanceEntitlementYear?: number;
     /** Dates used to calculate the approved total; unchanged by later calendar edits. */
     workingDates?: string[];
     /** Audited office-attendance evidence for an approved leave day subsequently removed. */
@@ -249,6 +256,8 @@ export interface LeaveRequest extends BaseRecord {
     specialRequest?: {
       reason: string;
       countryManagerEmployeeId: RecordId;
+      /** Preserve separate supervisor and HR decisions where a different HR reviewer exists. */
+      excludedHrReviewerEmployeeId?: RecordId;
       allocations?: Array<{ policyId: RecordId; leaveYear: number; days: number }>;
       remainingPay?: "Paid" | "Unpaid";
       /** The portion of each approved date that payroll must treat as unpaid. */

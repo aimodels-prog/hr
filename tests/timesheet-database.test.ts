@@ -4,11 +4,14 @@ import { randomUUID } from "node:crypto";
 import { test } from "node:test";
 
 import postgres from "postgres";
+import { cancelOwnPendingRequestInDatabase } from "../src/lib/db/repositories/request-cancellation.repository.server.ts";
 
 import {
   decideTimesheetInDatabase,
   generateTimesheetPeriodsInDatabase,
   getOrCreateTimesheetInDatabase,
+  getOwnCurrentTimesheetReview,
+  getOwnTimesheetPeriodSummaries,
   listTimesheetSnapshotForActor,
   lockTimesheetForPayrollInDatabase,
   processTimesheetWorker,
@@ -90,7 +93,7 @@ test(
         await sql`INSERT INTO employees (id,organisation_id,employee_number,legal_name,preferred_name,work_email,department_id,position_id,location_id,employment_type_id,line_manager_id,status,start_date,created_by,updated_by,created_at,updated_at) VALUES (${personId},${organisationId},${`TS-${personId.slice(0, 6)}`},${name},${name},${`${personId}@viahr.test`},${departmentId},${positionId},${locationId},${employmentTypeId},${managerId},'Active','2020-01-01',${hrUserId},${hrUserId},${createdAt},${createdAt})`;
         await sql`INSERT INTO users (id,organisation_id,employee_id,display_name,workspace_email,status,created_by,updated_by,created_at,updated_at) VALUES (${userId},${organisationId},${personId},${name},${`${personId}@viahr.test`},'Active',${hrUserId},${hrUserId},${createdAt},${createdAt})`;
       }
-      await sql`INSERT INTO app_settings (organisation_id,timezone,base_currency,working_days,standard_daily_hours,standard_weekly_hours,leave_year_start,leave_year_end,document_reminder_days,employee_number_format,candidate_reference_format,created_by,updated_by) VALUES (${organisationId},'Asia/Dubai','AED',${[1, 2, 3, 4, 5]},8,40,'01-01','12-31',${[60, 30, 14, 7]},'VIA-{SEQ}','CAN-{SEQ}',${hrUserId},${hrUserId})`;
+      await sql`INSERT INTO app_settings (organisation_id,timezone,base_currency,working_days,standard_daily_hours,standard_weekly_hours,leave_year_start,leave_year_end,document_reminder_days,employee_number_format,candidate_reference_format,created_by,updated_by) VALUES (${organisationId},'Asia/Dubai','AED',${[1, 2, 3, 4, 5]},9,45,'01-01','12-31',${[60, 30, 14, 7]},'VIA-{SEQ}','CAN-{SEQ}',${hrUserId},${hrUserId})`;
 
       for (const userId of [managerUserId, otherManagerUserId]) {
         await sql`INSERT INTO user_roles (organisation_id,user_id,role_id,assigned_by,reason)
@@ -110,9 +113,9 @@ test(
         {
           periodFrequency: "Weekly",
           weeklyPeriodStartDay: 1,
-          standardDailyHours: 8,
+          standardDailyHours: 9,
           submissionDeadlineDays: 2,
-          overtimeThresholdWeekly: 40,
+          overtimeThresholdWeekly: 45,
           allowCopyPreviousWeek: true,
           payrollLockBehaviour: "Manual by HR",
           requireHrOvertimeVerification: false,
@@ -137,7 +140,7 @@ test(
         const date = new Date(monday);
         date.setUTCDate(date.getUTCDate() + offset);
         const workDate = date.toISOString().slice(0, 10);
-        hours[workDate] = 8;
+        hours[workDate] = 9;
         if (offset === 0) {
           await saveOfficeException(
             organisationId,
@@ -154,8 +157,62 @@ test(
           );
           continue;
         }
-        await sql`INSERT INTO attendance_records (id,organisation_id,employee_id,date,clock_in_at,clock_out_at,break_minutes,source,status,calculated_hours,created_by,updated_by) VALUES (${randomUUID()},${organisationId},${employeeId},${workDate},${`${workDate}T08:00:00.000Z`},${`${workDate}T17:00:00.000Z`},60,'Web','Present',8,${employeeUserId},${employeeUserId})`;
+        await sql`INSERT INTO attendance_records (id,organisation_id,employee_id,date,clock_in_at,clock_out_at,break_minutes,source,status,calculated_hours,created_by,updated_by) VALUES (${randomUUID()},${organisationId},${employeeId},${workDate},${`${workDate}T08:00:00.000Z`},${offset === 4 ? null : `${workDate}T17:00:00.000Z`},60,'Web','Present',${offset === 4 ? 0 : 8},${employeeUserId},${employeeUserId})`;
       }
+      const correctedDate = Object.keys(hours).at(-1)!;
+      const beforeReview = await getOwnCurrentTimesheetReview(
+        organisationId,
+        timesheetId,
+        employeeActor,
+      );
+      assert.equal(
+        beforeReview?.reconciliation.days.find((day) => day.date === correctedDate)?.status,
+        "Incomplete Attendance",
+      );
+      assert.equal(beforeReview?.reconciliation.timesheetWorkHours, 36);
+      await assert.rejects(
+        getOwnCurrentTimesheetReview(organisationId, timesheetId, otherManagerActor),
+        /not available/,
+      );
+      await sql`UPDATE attendance_records SET clock_out_at=${`${correctedDate}T17:00:00.000Z`}, calculated_hours=8, updated_by=${hrUserId} WHERE organisation_id=${organisationId} AND employee_id=${employeeId} AND date=${correctedDate}`;
+      const afterReview = await getOwnCurrentTimesheetReview(
+        organisationId,
+        timesheetId,
+        employeeActor,
+      );
+      assert.equal(
+        afterReview?.reconciliation.days.find((day) => day.date === correctedDate)?.status,
+        "Matched",
+      );
+      assert.equal(afterReview?.reconciliation.timesheetWorkHours, 45);
+      const awayId = randomUUID();
+      await sql`UPDATE attendance_records SET clock_out_at=${`${correctedDate}T16:30:00.000Z`}, calculated_hours=7.5, updated_by=${hrUserId} WHERE organisation_id=${organisationId} AND employee_id=${employeeId} AND date=${correctedDate}`;
+      await sql`INSERT INTO time_away (id,organisation_id,employee_id,date,start_time,end_time,category,note,status,created_by,updated_by)
+        VALUES (${awayId},${organisationId},${employeeId},${correctedDate},'20:30','21:00','Personal matter','Refresh test','Pending HR',${employeeUserId},${employeeUserId})`;
+      const pendingSummary = (
+        await getOwnTimesheetPeriodSummaries(organisationId, [periodId], employeeActor)
+      )[0];
+      assert.equal(pendingSummary?.summary?.workedHours, 44.5);
+      await sql`UPDATE time_away SET status='Approved', treatment='Paid time', reviewed_by=${hrUserId}, updated_by=${hrUserId} WHERE id=${awayId}`;
+      const approvedSummary = (
+        await getOwnTimesheetPeriodSummaries(organisationId, [periodId], employeeActor)
+      )[0];
+      const approvedDetail = await getOwnCurrentTimesheetReview(
+        organisationId,
+        timesheetId,
+        employeeActor,
+      );
+      assert.equal(approvedSummary?.summary?.workedHours, 45);
+      assert.deepEqual(approvedSummary?.summary, approvedDetail?.reconciliation.periodSummary);
+      const notStarted = (
+        await getOwnTimesheetPeriodSummaries(organisationId, [periodId], otherManagerActor)
+      )[0];
+      assert.equal(notStarted?.status, "Not Started");
+      const [managerDraft] =
+        await sql`SELECT count(*)::int AS count FROM timesheets WHERE employee_id=${otherManagerEmployeeId} AND period_id=${periodId}`;
+      assert.equal(managerDraft?.count, 0);
+      await sql`DELETE FROM time_away WHERE id=${awayId}`;
+      await sql`UPDATE attendance_records SET clock_out_at=${`${correctedDate}T17:00:00.000Z`}, calculated_hours=8, updated_by=${hrUserId} WHERE organisation_id=${organisationId} AND employee_id=${employeeId} AND date=${correctedDate}`;
       await saveTimesheetDraftInDatabase(
         organisationId,
         timesheetId,
@@ -176,8 +233,8 @@ test(
       await submitTimesheetInDatabase(organisationId, timesheetId, employeeActor);
       const [recordedTotals] =
         await sql`SELECT expected_hours,total_hours,attendance_reconciliation_snapshot FROM timesheets WHERE id=${timesheetId}`;
-      assert.equal(Number(recordedTotals!.expected_hours), 40);
-      assert.equal(Number(recordedTotals!.total_hours), 40);
+      assert.equal(Number(recordedTotals!.expected_hours), 45);
+      assert.equal(Number(recordedTotals!.total_hours), 45);
       const reconciliation = recordedTotals!.attendance_reconciliation_snapshot as {
         attendanceHours: number;
         days: Array<{ date: string; attendanceHours: number }>;
@@ -188,8 +245,8 @@ test(
       );
       assert.equal(
         reconciliation.days.find((day) => day.date === startDate)?.attendanceHours,
-        8,
-        "the office exception stores a nine-hour presence day but credits eight work hours",
+        9,
+        "the office exception credits exactly the nine-hour target",
       );
       assert.ok(reconciliation.attendanceHours > 0);
       await assert.rejects(
@@ -208,16 +265,53 @@ test(
       ]);
       assert.equal(managerRace.filter((result) => result.status === "fulfilled").length, 1);
       const [routineApproval] = await sql`
-        SELECT status, approved_by FROM timesheets WHERE id = ${timesheetId}
+        SELECT status, approved_by, record_version FROM timesheets WHERE id = ${timesheetId}
       `;
       assert.equal(routineApproval?.status, "Pending HR");
       assert.equal(routineApproval?.approved_by, null, "Final approval waits for HR");
+      const [beforeCancel] =
+        await sql`SELECT count(*)::int AS entries FROM timesheet_entries WHERE timesheet_id=${timesheetId} AND archived_at IS NULL`;
+      await cancelOwnPendingRequestInDatabase(
+        organisationId,
+        "Timesheets",
+        timesheetId,
+        routineApproval!.record_version,
+        employeeActor,
+      );
+      const [withdrawn] =
+        await sql`SELECT status, submitted_at, supervisor_reviewed_by FROM timesheets WHERE id=${timesheetId}`;
+      assert.deepEqual(
+        { ...withdrawn },
+        { status: "Draft", submitted_at: null, supervisor_reviewed_by: null },
+      );
+      const [afterCancel] =
+        await sql`SELECT count(*)::int AS entries FROM timesheet_entries WHERE timesheet_id=${timesheetId} AND archived_at IS NULL`;
+      assert.equal(afterCancel?.entries, beforeCancel?.entries);
+      await assert.rejects(
+        decideTimesheetInDatabase(organisationId, timesheetId, "approve", undefined, hrActor),
+      );
+      await submitTimesheetInDatabase(organisationId, timesheetId, employeeActor);
+      await decideTimesheetInDatabase(
+        organisationId,
+        timesheetId,
+        "approve",
+        undefined,
+        managerActor,
+      );
       await assert.rejects(lockTimesheetForPayrollInDatabase(organisationId, timesheetId, hrActor));
       await decideTimesheetInDatabase(organisationId, timesheetId, "approve", undefined, hrActor);
       const [hrApproval] =
         await sql`SELECT status, approved_by FROM timesheets WHERE id = ${timesheetId}`;
       assert.equal(hrApproval?.status, "Approved");
       assert.equal(hrApproval?.approved_by, hrActor.userId);
+      assert.deepEqual(
+        await getOwnTimesheetPeriodSummaries(organisationId, [periodId], employeeActor),
+        [{ periodId, status: "Approved", summary: null }],
+      );
+      assert.equal(
+        await getOwnCurrentTimesheetReview(organisationId, timesheetId, employeeActor),
+        null,
+      );
       const decisionAudits = await sql`
         SELECT action, after_summary FROM audit_events
         WHERE organisation_id = ${organisationId}
@@ -226,12 +320,16 @@ test(
           AND action = 'approve'
         ORDER BY occurred_at
       `;
-      assert.equal(decisionAudits.length, 2, "manager and HR each preserve their own review");
+      assert.equal(
+        decisionAudits.length,
+        3,
+        "the withdrawn cycle and both final reviews stay in history",
+      );
       for (const audit of decisionAudits) {
         const decisionSnapshot = audit.after_summary.decisionSnapshot;
         assert.equal(decisionSnapshot.version, 1);
         assert.deepEqual(decisionSnapshot.period, { startDate, endDate });
-        assert.equal(decisionSnapshot.totals.workedHours, 40);
+        assert.equal(decisionSnapshot.totals.workedHours, 45);
         assert.equal(decisionSnapshot.workEntries[0].projectName, "Trade Operations");
         assert.equal(
           decisionSnapshot.workEntries[0].notes,

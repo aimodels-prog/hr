@@ -33,6 +33,22 @@ test("signed work gaps explain direction without calling extra time overtime", (
   assert.equal(formatSignedHours(0), "0 h");
 });
 
+test("8h30m turns a nine-hour day green without crediting the missing 30 minutes", () => {
+  const day = (workedHours: number) =>
+    meetsTimesheetDailyTarget({
+      workedHours,
+      paidLeaveHours: 0,
+      holidayHours: 0,
+      targetHours: 9,
+      workingDay: true,
+    });
+  assert.equal(day(8 + 29 / 60), false);
+  assert.equal(day(8.5), true);
+  assert.equal(meetsTimesheetWorkTarget(8.5, 9), false);
+  assert.equal(meetsTimesheetWorkTarget(44.5, 45), false);
+  assert.equal(meetsTimesheetWorkTarget(9, 9), true);
+});
+
 test("paid leave completes a workday, while a weekend turns green only for actual eight-hour work", () => {
   const input = {
     workedHours: 4,
