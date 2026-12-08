@@ -3,11 +3,14 @@ import test from "node:test";
 import {
   formatRecognitionDuration,
   formatRecognitionHours,
+  leaderboardCoverage,
   leaderboardWindow,
   rankAttendanceLeaderboard,
   readLeaderboardSettings,
+  readLeaderboardStartDate,
   recognitionAward,
   recognitionDayMs,
+  recognitionHasMaternityLeave,
   recognitionOfficeInterval,
   recognitionPaidLeaveMs,
   recognitionPersonalInterval,
@@ -77,6 +80,31 @@ test("monthly rankings use the first and last days of the selected calendar mont
     start: "2027-01-01",
     end: "2027-01-03",
   });
+});
+
+test("VIA's November coverage excludes earlier rankings and only reads worked dates through today", () => {
+  const today = "2026-12-08";
+  const startsOn = readLeaderboardStartDate({ attendanceLeaderboardStartsOn: "2026-11-01" });
+  assert.equal(startsOn, "2026-11-01");
+  assert.equal(
+    readLeaderboardStartDate({ attendanceLeaderboardStartsOn: "2026-02-30" }),
+    undefined,
+  );
+  assert.deepEqual(leaderboardCoverage(leaderboardWindow(today, "year"), today, startsOn), {
+    window: { start: "2026-11-01", end: "2026-12-08" },
+    evidence: { start: "2026-11-01", end: "2026-12-08" },
+  });
+  assert.equal(
+    leaderboardCoverage(leaderboardWindow(today, "month", "2026-10"), today, startsOn).evidence,
+    null,
+  );
+  assert.deepEqual(
+    leaderboardCoverage(leaderboardWindow(today, "month", "2026-11"), today, startsOn),
+    {
+      window: { start: "2026-11-01", end: "2026-11-30" },
+      evidence: { start: "2026-11-01", end: "2026-12-03" },
+    },
+  );
 });
 
 test("the weekly ranking omits the previous week and Friday or Saturday hours", () => {
@@ -219,6 +247,82 @@ test("paid leave adds to worked hours; leave alone is credited but not ranked", 
     assert.equal(worked.unranked[0]?.name, "A L.");
     assert.equal(worked.unranked[0]?.paidLeaveDurationMs, undefined);
   }
+});
+
+test("approved maternity days contribute no ranking credit, even for a half-day or overlapping leave", () => {
+  const date = "2026-12-02";
+  const daily = {
+    date,
+    through: date,
+    workingDays: [0, 1, 2, 3, 4],
+    dailyHours: 9,
+    holiday: false,
+  };
+  const maternity = {
+    startDate: "2026-12-01",
+    endDate: "2026-12-03",
+    status: "Approved",
+    isHalfDay: true,
+    policySnapshot: { type: "Maternity", isPaid: true, workingDates: ["2026-12-01", date] },
+  };
+  const annual = { ...maternity, isHalfDay: false, policySnapshot: { type: "Annual" } };
+  assert.equal(recognitionHasMaternityLeave([maternity], date), true);
+  assert.equal(recognitionHasMaternityLeave([maternity], "2026-12-03"), false);
+  assert.equal(recognitionHasMaternityLeave([{ ...maternity, status: "Pending HR" }], date), false);
+  assert.equal(
+    recognitionHasMaternityLeave(
+      [{ ...maternity, policySnapshot: null, policyType: "Maternity" }],
+      date,
+    ),
+    true,
+  );
+  assert.equal(recognitionPaidLeaveMs({ ...daily, leave: [annual, maternity] }), 0);
+  assert.equal(recognitionPaidLeaveMs({ ...daily, leave: [annual] }), ms(540));
+});
+
+test("monthly and yearly rankings never add leave from a week without verified office attendance", () => {
+  const today = "2026-12-08";
+  const leave = (date: string) => ({ ...day(date, 0), paidLeaveDurationMs: ms(540) });
+  const person = {
+    id: "staff",
+    name: "Mixed attendance",
+    days: [
+      leave("2026-10-29"),
+      day("2026-11-01", ms(480)),
+      leave("2026-11-03"),
+      day("2026-11-09", ms(120), 0),
+      leave("2026-11-12"),
+      day("2026-11-13", ms(60)),
+      leave("2026-11-22"),
+      day("2026-11-30", ms(540)),
+    ],
+  };
+  for (const period of ["month", "year"] as const) {
+    const requested = leaderboardWindow(today, period, period === "month" ? "2026-11" : undefined);
+    const { window } = leaderboardCoverage(requested, today, "2026-11-01");
+    const result = rankAttendanceLeaderboard(window, [person], { id: person.id, hr: true });
+    // Approved visits and actual weekend work count as work, but neither qualifies a leave week.
+    assert.equal(result.own?.minutes, 480 + 120 + 60 + 540 + 540);
+    assert.equal(result.own?.paidLeaveDurationMs, ms(540));
+  }
+});
+
+test("a worked day across a month boundary can qualify leave without adding out-of-month work", () => {
+  const person = {
+    id: "staff",
+    name: "Month boundary",
+    days: [
+      day("2026-11-30", ms(540)),
+      { ...day("2026-12-01", 0), paidLeaveDurationMs: ms(540) },
+      day("2026-12-06", ms(510)),
+    ],
+  };
+  const result = rankAttendanceLeaderboard(leaderboardWindow("2026-12-08", "month"), [person], {
+    id: person.id,
+    hr: true,
+  });
+  assert.equal(result.own?.minutes, 510 + 540);
+  assert.equal(result.own?.paidLeaveDurationMs, ms(540));
 });
 
 test("staff see joint leaders, their own rank, and no peer profile identifiers", () => {

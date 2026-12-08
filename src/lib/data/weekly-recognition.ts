@@ -65,6 +65,34 @@ export function shiftRecognitionDate(date: string, offset: number): string {
   return day.toISOString().slice(0, 10);
 }
 
+export function readLeaderboardStartDate(additional: Record<string, unknown> | undefined) {
+  const value = additional?.["attendanceLeaderboardStartsOn"];
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return undefined;
+  const date = new Date(`${value}T12:00:00Z`);
+  return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value
+    ? value
+    : undefined;
+}
+
+/** Show only comparable dates, and read the full workweeks behind the selected period. */
+export function leaderboardCoverage(
+  requested: LeaderboardWindow,
+  today: string,
+  startsOn?: string,
+) {
+  const through = requested.end < today ? requested.end : today;
+  if (startsOn && startsOn > through) return { window: requested, evidence: null };
+  const start = startsOn && startsOn > requested.start ? startsOn : requested.start;
+  const weekStart = attendanceWeekStart(start, 0);
+  const weekEnd = shiftRecognitionDate(attendanceWeekStart(through, 0), 4);
+  const evidenceStart = startsOn && startsOn > weekStart ? startsOn : weekStart;
+  const evidenceEnd = weekEnd < today ? weekEnd : today;
+  return {
+    window: { start, end: requested.end },
+    evidence: { start: evidenceStart, end: evidenceEnd > through ? evidenceEnd : through },
+  };
+}
+
 export function recognitionWindows(today: string, weekStartDay: number) {
   const start = attendanceWeekStart(today, weekStartDay);
   return {
@@ -126,6 +154,18 @@ export function hasVerifiedOfficeAttendance(
   );
 }
 
+type RecognitionLeave = ApprovedLeaveDates & { policyType?: string | null };
+
+/** Maternity is an absence for recognition, even if an imported row was marked half-day. */
+export function recognitionHasMaternityLeave(leave: readonly RecognitionLeave[], date: string) {
+  return leave.some((row) => {
+    const type = row.policySnapshot?.type ?? row.policyType ?? row.policySnapshot?.name;
+    return (
+      /^maternity(?:\s+leave)?$/i.test(type?.trim() ?? "") && approvedLeaveFraction([row], date) > 0
+    );
+  });
+}
+
 /** Use the organisation's scheduled hours, not clock time or the leave balance deduction. */
 export function recognitionPaidLeaveMs(input: {
   date: string;
@@ -133,11 +173,12 @@ export function recognitionPaidLeaveMs(input: {
   workingDays: readonly number[];
   dailyHours: number;
   holiday: boolean;
-  leave: readonly ApprovedLeaveDates[];
+  leave: readonly RecognitionLeave[];
 }) {
   if (
     input.date > input.through ||
     input.holiday ||
+    recognitionHasMaternityLeave(input.leave, input.date) ||
     !Number.isFinite(input.dailyHours) ||
     input.dailyHours <= 0 ||
     !input.workingDays.includes(new Date(`${input.date}T12:00:00Z`).getUTCDay())
@@ -172,16 +213,25 @@ export function rankAttendanceLeaderboard(
   viewer: { id: string; hr: boolean },
 ) {
   const totals = people.map(({ days, ...person }) => {
-    const paidLeaveDurationMs = days.reduce(
-      (sum, day) =>
-        day.date >= window.start && day.date <= window.end
-          ? sum + (day.paidLeaveDurationMs ?? 0)
-          : sum,
-      0,
-    );
+    const weeksWithOffice = new Set<string>();
+    for (const day of days) {
+      if (day.officeDurationMs <= 0) continue;
+      const sunday = attendanceWeekStart(day.date, 0);
+      if (day.date <= shiftRecognitionDate(sunday, 4)) weeksWithOffice.add(sunday);
+    }
+    let paidLeaveDurationMs = 0;
+    let recordedLeaveDurationMs = 0;
+    for (const day of days) {
+      if (day.date < window.start || day.date > window.end || !day.paidLeaveDurationMs) continue;
+      recordedLeaveDurationMs += day.paidLeaveDurationMs;
+      const sunday = attendanceWeekStart(day.date, 0);
+      if (day.date <= shiftRecognitionDate(sunday, 4) && weeksWithOffice.has(sunday))
+        paidLeaveDurationMs += day.paidLeaveDurationMs;
+    }
     return {
       ...person,
       paidLeaveDurationMs,
+      recordedLeaveDurationMs,
       durationMs: recognitionTotalMs(days, window.start, window.end) + paidLeaveDurationMs,
       verifiedOffice: hasVerifiedOfficeAttendance(days, window),
     };
@@ -206,9 +256,18 @@ export function rankAttendanceLeaderboard(
         b.durationMs - a.durationMs || a.name.localeCompare(b.name) || a.id.localeCompare(b.id),
     );
   const unranked = totals
-    .filter(({ verifiedOffice, paidLeaveDurationMs }) => !verifiedOffice && paidLeaveDurationMs > 0)
+    .filter(
+      ({ verifiedOffice, recordedLeaveDurationMs }) =>
+        !verifiedOffice && recordedLeaveDurationMs > 0,
+    )
     .sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id))
-    .map((person) => display({ ...person, durationMs: person.paidLeaveDurationMs }));
+    .map((person) =>
+      display({
+        ...person,
+        durationMs: person.recordedLeaveDurationMs,
+        paidLeaveDurationMs: person.recordedLeaveDurationMs,
+      }),
+    );
   let rank = 1;
   const entries = ranked.map((person, index): LeaderboardEntry => {
     if (index > 0 && person.durationMs !== ranked[index - 1]?.durationMs) rank = index + 1;

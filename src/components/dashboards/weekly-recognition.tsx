@@ -90,8 +90,8 @@ const shortDate = new Intl.DateTimeFormat("en-GB", {
   timeZone: "UTC",
 });
 function windowLabel(period: LeaderboardPeriod, window: LeaderboardWindow) {
-  if (period === "year") return `${window.end.slice(0, 4)} · year to date`;
-  return `${shortDate.format(noonUtc(window.start))} – ${shortDate.format(noonUtc(window.end))} ${window.end.slice(0, 4)}`;
+  const range = `${shortDate.format(noonUtc(window.start))} – ${shortDate.format(noonUtc(window.end))} ${window.end.slice(0, 4)}`;
+  return period === "year" ? `${range} · year to date` : range;
 }
 
 function LeaderboardName({ entry }: { entry: LeaderboardPersonTotal }) {
@@ -133,10 +133,16 @@ export function AttendanceLeaderboard() {
   const result = query.isPlaceholderData ? undefined : team?.leaderboard;
   const monthValue = month ?? team?.currentMonth;
   const currentMonth = team?.currentMonth;
-  const canGoBack = Boolean(monthValue && monthValue > "1900-01");
+  const earliestMonth = team?.earliestMonth ?? "1900-01";
+  const canGoBack = Boolean(monthValue && monthValue > earliestMonth);
   const canGoForward = Boolean(monthValue && currentMonth && monthValue < currentMonth);
   const chooseMonth = (value: string) => {
-    if (currentMonth && LEADERBOARD_MONTH_PATTERN.test(value) && value <= currentMonth)
+    if (
+      currentMonth &&
+      LEADERBOARD_MONTH_PATTERN.test(value) &&
+      value >= earliestMonth &&
+      value <= currentMonth
+    )
       setMonth(value === currentMonth ? undefined : value);
   };
   const canManage = activeRole === "HR" || activeRole === "Super Admin";
@@ -216,7 +222,7 @@ export function AttendanceLeaderboard() {
               <input
                 type="month"
                 aria-label="Ranking month"
-                min="1900-01"
+                min={earliestMonth}
                 max={currentMonth}
                 value={monthValue}
                 onChange={(event) => chooseMonth(event.currentTarget.value)}
@@ -333,7 +339,7 @@ export function AttendanceLeaderboard() {
             <p className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-xl border border-primary/20 bg-card px-3 py-2 text-sm">
               <span className="font-semibold">You · Not ranked</span>
               <span className="ml-auto tabular-nums">
-                {formatRecognitionDuration(result.ownUnranked.durationMs)} credited
+                {formatRecognitionDuration(result.ownUnranked.durationMs)} paid leave
               </span>
             </p>
           )}
@@ -354,7 +360,7 @@ export function AttendanceLeaderboard() {
                     <LeaderboardName entry={entry} />
                     {canManage && (
                       <span className="tabular-nums">
-                        {formatRecognitionDuration(entry.durationMs)} credited
+                        {formatRecognitionDuration(entry.durationMs)} paid leave
                       </span>
                     )}
                   </li>
