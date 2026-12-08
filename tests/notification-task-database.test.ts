@@ -349,7 +349,7 @@ test(
       ).find((task) => task.id === `employment-hr-${ids.employee}`);
       assert.equal(
         employmentTask?.actionUrl,
-        `/staff/employees/${ids.employee}#section=employment`,
+        `/staff/request-detail/Profile%20updates/${ids.employee}`,
       );
       assert.equal(employmentTask?.sourceType, "employee");
       assert.equal(
