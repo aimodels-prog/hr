@@ -799,8 +799,9 @@ export async function listTimesheetSnapshotForActor(
     .from(appSettings)
     .where(eq(appSettings.organisationId, organisationId))
     .limit(1);
+  const creditThrough = organisationDate(new Date(), calendarSettings?.timezone ?? "UTC");
   const currentPeriod = timesheetPeriodDates(
-    organisationDate(new Date(), calendarSettings?.timezone ?? "UTC"),
+    creditThrough,
     settingsRow?.periodFrequency ?? "Monthly",
     settingsRow?.weeklyPeriodStartDay ?? 1,
   );
@@ -909,6 +910,7 @@ export async function listTimesheetSnapshotForActor(
     if (!period || !["Draft", "Returned", "Pending Manager", "Pending HR"].includes(item.status))
       return null;
     return timesheetAbsences({
+      through: creditThrough,
       dates: dateRange(period.startDate, period.endDate).filter(
         (date) => !person?.startDate || date >= person.startDate,
       ),
@@ -1227,6 +1229,7 @@ async function absencesForPeriod(
   employeeId: string,
   period: { startDate: string; endDate: string },
   dailyHours: number,
+  through?: string,
 ) {
   const [orgSettings] = await tx
     .select()
@@ -1278,6 +1281,7 @@ async function absencesForPeriod(
   const holidaySet = new Set<string>(holidays.map((item: { date: string }) => item.date));
   const workingDays = orgSettings?.workingDays ?? [1, 2, 3, 4, 5];
   return timesheetAbsences({
+    ...(through ? { through } : {}),
     dates: dateRange(period.startDate, period.endDate).filter((date) => date >= employee.startDate),
     workingDays,
     dailyHours,
@@ -1319,6 +1323,7 @@ async function buildTimesheetReconciliation(
     "periodId" | "employeeId" | "attendanceDiscrepancyExplanations"
   > & { id?: string },
   knownPeriod?: typeof timesheetPeriods.$inferSelect,
+  through?: string,
 ) {
   const period: typeof timesheetPeriods.$inferSelect | undefined =
     knownPeriod ??
@@ -1471,6 +1476,7 @@ async function buildTimesheetReconciliation(
     sheet.employeeId,
     period,
     standardDay,
+    through ?? organisationDate(new Date(), trackingSettings?.timezone ?? "UTC"),
   );
   const leaveByDate = new Map<string, number>();
   const holidayByDate = new Map<string, number>();
@@ -2562,6 +2568,7 @@ export async function processTimesheetWorker(at = new Date()) {
               employee.id,
               period,
               Number(settings.standardDailyHours),
+              todayKey,
             );
             fullyCovered =
               absence.expectedWorkHours === 0 && absence.entries.some((entry) => entry.isLeave);
@@ -2624,6 +2631,8 @@ export async function processTimesheetWorker(at = new Date()) {
                     tx,
                     organisation.organisationId,
                     current,
+                    undefined,
+                    todayKey,
                   );
                   const evidence = await tx
                     .select({ id: timesheetEntries.id })
@@ -2778,7 +2787,13 @@ export async function processTimesheetWorker(at = new Date()) {
         )
         .for("update");
       for (const sheet of mutableSheets) {
-        const snapshot = await buildTimesheetReconciliation(tx, organisation.organisationId, sheet);
+        const snapshot = await buildTimesheetReconciliation(
+          tx,
+          organisation.organisationId,
+          sheet,
+          undefined,
+          todayKey,
+        );
         const previous = sheet.attendanceReconciliationSnapshot as Record<string, unknown> | null;
         const comparablePrevious = previous ? { ...previous, generatedAt: "" } : null;
         const comparableNext = { ...snapshot, generatedAt: "" };

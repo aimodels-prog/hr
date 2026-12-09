@@ -383,23 +383,17 @@ test("attendance leaderboard counts office and visits, hides away staff, and res
   const travelId = randomUUID();
   let organisationId: string | undefined;
   let previousVisibility: unknown;
-  let previousWeekStart: number | null = null;
-  let timesheetSettingsId: string | undefined;
   try {
-    const [settings] =
-      await sql`SELECT s.organisation_id, s.timezone, t.weekly_period_start_day AS week_start,
+    const [settings] = await sql`SELECT s.organisation_id, s.timezone,
         s.additional_settings->'attendanceLeaderboard' AS visibility
-      FROM app_settings s LEFT JOIN timesheet_settings t USING (organisation_id)
+      FROM app_settings s
       JOIN employees e ON e.organisation_id=s.organisation_id
       WHERE e.work_email='omar.rahman@via-int.com'`;
     organisationId = settings!.organisation_id;
     previousVisibility = settings!.visibility;
-    previousWeekStart = settings!.week_start;
     await sql`UPDATE app_settings SET additional_settings=additional_settings-'attendanceLeaderboard' WHERE organisation_id=${organisationId!}`;
     const today = siteVisitLocalNow(settings!.timezone).date;
-    // Keep the personal-award fixture independent of the fixed team workweek.
-    const fixtureWeekStart = new Date(`${shiftRecognitionDate(today, 1)}T12:00:00Z`).getUTCDay();
-    const { last } = recognitionWindows(today, fixtureWeekStart);
+    const { last } = recognitionWindows(today);
     const current = leaderboardWindow(today, "week");
     const currentDates = Array.from({ length: 5 }, (_, i) =>
       shiftRecognitionDate(current.start, i),
@@ -423,12 +417,6 @@ test("attendance leaderboard counts office and visits, hides away staff, and res
     const visitOnly = fixturePeople.find(
       (item) => item.work_email === "yusuf.balushi@via-int.com",
     )!;
-    const [timesheetSettings] = await sql`INSERT INTO timesheet_settings
-      (organisation_id,weekly_period_start_day,standard_daily_hours,submission_deadline_days,overtime_threshold_weekly,payroll_lock_behaviour,attendance_variance_tolerance_hours,created_by,updated_by)
-      VALUES (${organisationId!},${fixtureWeekStart},8,5,40,'Manual by HR',0.5,${omar.user_id},${omar.user_id})
-      ON CONFLICT (organisation_id) DO UPDATE SET weekly_period_start_day=excluded.weekly_period_start_day
-      RETURNING id`;
-    timesheetSettingsId = timesheetSettings!.id;
     for (const [person, clockOut] of [
       [omar, "17:20"],
       [layla, "16:20"],
@@ -533,6 +521,13 @@ test("attendance leaderboard counts office and visits, hides away staff, and res
     await expect(board.getByRole("status")).toHaveCount(0);
     await board.getByRole("button", { name: "Year" }).click();
     await expect(board.getByText(/year to date/)).toBeVisible();
+    await expect(board.getByRole("button", { name: "Total credited hours" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    await expect(board.getByRole("region", { name: "My credited hours" })).toBeVisible();
+    await expect(board.getByText("Approved paid leave", { exact: true })).toBeVisible();
+    await expect(board.getByRole("region", { name: "Yearly leader" })).toHaveCount(0);
     await signInAs(page, layla.work_email, layla.legal_name, "/staff");
     await expect(page.getByTestId("personal-weekly-award")).toContainText("Over 40h");
     // Five 08:00–16:20 shifts total exactly 2,500 minutes.
@@ -562,10 +557,6 @@ test("attendance leaderboard counts office and visits, hides away staff, and res
     await sql`DELETE FROM office_exceptions WHERE id=${officeExceptionId}`;
     await sql`DELETE FROM leave_requests WHERE id=${leaveId}`;
     await sql`DELETE FROM travel_requests WHERE id=${travelId}`;
-    if (timesheetSettingsId && previousWeekStart !== null)
-      await sql`UPDATE timesheet_settings SET weekly_period_start_day=${previousWeekStart} WHERE id=${timesheetSettingsId}`;
-    else if (timesheetSettingsId)
-      await sql`DELETE FROM timesheet_settings WHERE id=${timesheetSettingsId}`;
     if (organisationId) {
       if (previousVisibility != null) {
         await sql`UPDATE app_settings SET additional_settings=jsonb_set(additional_settings,'{attendanceLeaderboard}',${sql.json(previousVisibility as never)}) WHERE organisation_id=${organisationId}`;

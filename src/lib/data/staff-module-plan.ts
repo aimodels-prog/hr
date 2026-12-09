@@ -5,6 +5,7 @@ export type StaffModule =
   | "leave"
   | "timesheets"
   | "attendance"
+  | "attendanceAdministration"
   | "overtime"
   | "travel"
   | "performance"
@@ -68,6 +69,7 @@ export function staffPageModules(
     return ["documents", "timesheets", "lifecycle"];
   }
   if (/^\/staff\/(me\/)?leave(?:-|\/|$)/.test(path)) return ["leave"];
+  if (path === "/staff/attendance") return hr ? ["attendanceAdministration"] : [];
   if (/^\/staff\/(me\/)?attendance(?:\/|$)/.test(path)) return ["attendance", "leave"];
   if (/^\/staff\/(me\/)?timesheet/.test(path)) return ["timesheets", "leave", "attendance"];
   if (/^\/staff\/(me\/)?overtime/.test(path)) return ["overtime", "timesheets"];
@@ -96,7 +98,7 @@ export const DASHBOARD_MODULES = {
     "overtime",
     "training",
   ],
-  hr: ["documents", "lifecycle", "leave", "timesheets", "travel", "recruitment"],
+  hr: ["documents", "lifecycle", "leave", "timesheets", "travel"],
   manager: ["leave", "timesheets", "lifecycle", "performance", "attendance", "overtime"],
   accounts: ["travel", "payroll", "timesheets", "overtime"],
 } satisfies Record<string, StaffModule[]>;

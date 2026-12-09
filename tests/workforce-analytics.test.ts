@@ -85,9 +85,9 @@ test("attendance completion credits paid leave and remote work but not unpaid le
     ...base,
     leave: [{ ...leave, isHalfDay: true }],
   });
-  assert.deepEqual([paid?.attendanceCredit, paid?.attendanceTarget], [8, 8]);
+  assert.deepEqual([paid?.attendanceCredit, paid?.attendanceTarget], [9, 9]);
   assert.deepEqual([unpaid?.attendanceCredit, unpaid?.attendanceTarget], [0, 0]);
-  assert.deepEqual([half?.attendanceCredit, half?.attendanceTarget], [4, 8]);
+  assert.deepEqual([half?.attendanceCredit, half?.attendanceTarget], [4.5, 8.5]);
 });
 
 test("daily, weekly and monthly attendance comparisons exclude today's unfinished shift from the score", () => {

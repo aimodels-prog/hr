@@ -18,7 +18,9 @@ import { validateSickPayTiers } from "../../data/sick-leave-payroll.ts";
 import { getLeaveEligibility, isOmaniNationality } from "../../data/leave-eligibility.ts";
 import { isSupervisorOptionalPosition } from "../../data/executive-reporting.ts";
 import { canReadLeaveAttachment } from "../../data/leave-attachment-access.ts";
-import { and, asc, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gte, inArray, isNull, lte, or, sql } from "drizzle-orm";
+import { EFFECTIVE_LEAVE_STATUSES } from "../../data/approved-leave.ts";
+import { attendanceLeaveOnDate } from "../../data/attendance-leave.ts";
 
 import type {
   EmployeeLeaveEntitlementOverride,
@@ -581,6 +583,49 @@ export interface LeaveDatabaseSnapshot {
     recordVersion: number;
   }>;
   entitlementOverrides: EmployeeLeaveEntitlementOverride[];
+}
+
+/** This projection contains no balances, private reasons, documents, or approval history. */
+export async function listApprovedAttendanceLeaveOnDate(
+  organisationId: string,
+  date: string,
+  actor: AuditActorContext,
+) {
+  if (!["HR", "Super Admin"].includes(actor.activeRole ?? ""))
+    throw new Error("Attendance administration access is required.");
+  const rows = await getDatabaseClient()
+    .select({
+      id: leaveRequests.id,
+      employeeId: leaveRequests.employeeId,
+      startDate: leaveRequests.startDate,
+      endDate: leaveRequests.endDate,
+      isHalfDay: leaveRequests.isHalfDay,
+      status: leaveRequests.status,
+      policySnapshot: leaveRequests.policySnapshot,
+    })
+    .from(leaveRequests)
+    .innerJoin(
+      employees,
+      and(eq(employees.id, leaveRequests.employeeId), eq(employees.organisationId, organisationId)),
+    )
+    .where(
+      and(
+        eq(leaveRequests.organisationId, organisationId),
+        isNull(leaveRequests.archivedAt),
+        isNull(employees.archivedAt),
+        inArray(leaveRequests.status, EFFECTIVE_LEAVE_STATUSES),
+        lte(leaveRequests.startDate, date),
+        gte(leaveRequests.endDate, date),
+      ),
+    )
+    .orderBy(desc(leaveRequests.createdAt), asc(leaveRequests.id));
+  return attendanceLeaveOnDate(
+    rows.map((row) => ({
+      ...row,
+      policySnapshot: row.policySnapshot as LeaveRequest["policySnapshot"],
+    })),
+    date,
+  );
 }
 
 export async function listLeaveSnapshotForActor(

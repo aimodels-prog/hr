@@ -12,7 +12,7 @@ import {
   defaultAttendanceLocation,
   matchesAttendanceListFilter,
 } from "@/lib/data/attendance-list";
-import { isApprovedRemoteWork, organisationDate } from "@/lib/data/approved-leave";
+import { isScheduledCreditDay, organisationDate } from "@/lib/data/approved-leave";
 import { SettingsService } from "@/lib/data/settings-service";
 import { AttendanceTrackingSettings } from "@/components/attendance/tracking-settings";
 import { OfficeExceptions } from "@/components/attendance/office-exceptions";
@@ -38,7 +38,6 @@ import { toast } from "sonner";
 import { LocationMap } from "@/components/attendance/location-map";
 import { RequirePermission, useCurrentUser } from "@/lib/auth";
 import { AttendanceService } from "@/lib/data/attendance-service";
-import { LeaveService } from "@/lib/data/leave-service";
 import type {
   AttendanceExceptionCase,
   AttendanceDevice,
@@ -52,18 +51,13 @@ import type {
 } from "@/lib/data/attendance-types";
 import { EmployeeService } from "@/lib/data/employee-service";
 import type { ActorContext } from "@/lib/data/types";
-import { withRequestTimeout } from "@/lib/data/request-timeout";
+import { withAbortableRequestTimeout, withRequestTimeout } from "@/lib/data/request-timeout";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { usePublicHolidays } from "@/components/attendance/use-public-holidays";
 import { publicHolidayOn } from "@/lib/data/public-holiday-calendar";
 import { listTimeAwayMonthFn } from "@/lib/server-functions/time-away.server";
+import { getApprovedAttendanceLeaveOnDateFn } from "@/lib/server-functions/leave.server";
 import { timeAwayMinutes } from "@/lib/data/time-away";
-import {
-  approvedLeaveCoversDate,
-  approvedLeaveFraction,
-  isAbsenceLeave,
-  isEffectiveLeave,
-} from "@/lib/data/approved-leave";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -149,7 +143,8 @@ function AttendanceAdminContent() {
   const [section, setSection] = useState("daily");
   const search = Route.useSearch();
   const navigate = Route.useNavigate();
-  const today = organisationDate(new Date(), new SettingsService().getAppSettingsSync().timezone);
+  const calendar = new SettingsService().getAppSettingsSync();
+  const today = organisationDate(new Date(), calendar.timezone);
   const date = search.date ?? today;
   const holidayCalendar = usePublicHolidays();
   const selectedHolidays = (holidayCalendar.data ?? []).filter((holiday) => holiday.date === date);
@@ -186,8 +181,8 @@ function AttendanceAdminContent() {
   const [capturingOffice, setCapturingOffice] = useState(false);
   const [officePreview, setOfficePreview] = useState<GeoReading | null>(null);
   const policy = attendanceService.getPolicy();
-  const [policyReady, setPolicyReady] = useState(false);
-  const [attendanceError, setAttendanceError] = useState("");
+  const [attendanceRefreshFailed, setAttendanceRefreshFailed] = useState(false);
+  const refreshAttendanceNow = useRef<(() => void) | null>(null);
   const [standardHours, setStandardHours] = useState(String(policy.standardDailyHours));
   const [expectedIn, setExpectedIn] = useState(policy.expectedClockIn);
   const [expectedOut, setExpectedOut] = useState(policy.expectedClockOut);
@@ -283,53 +278,43 @@ function AttendanceAdminContent() {
 
   useEffect(() => {
     let active = true;
-    let refreshing = false;
-    let initialPolicyLoaded = false;
-    setPolicyReady(false);
-    setAttendanceError("");
-    const refresh = async () => {
-      if (refreshing) return;
-      refreshing = true;
+    let pendingAttendance: AbortController | undefined;
+    const refreshAttendance = async () => {
+      if (!active || pendingAttendance) return;
+      const controller = new AbortController();
+      pendingAttendance = controller;
       try {
-        await withRequestTimeout(
-          Promise.all([
-            attendanceService.hydrateFromDatabase(actorContext),
-            new LeaveService().hydrateCompatibilityCache(actorContext),
-          ]),
-          "Attendance refresh timed out. Please reload the page.",
+        const changed = await withRequestTimeout(
+          attendanceService.hydrateFromDatabase(
+            actorContext,
+            () => active && !controller.signal.aborted,
+            controller.signal,
+            true,
+          ),
+          "Attendance refresh timed out.",
+          20_000,
+          () => controller.abort(),
         );
         if (active) {
-          setAttendanceError("");
-          if (!initialPolicyLoaded) {
-            const saved = attendanceService.getPolicy();
-            setStandardHours(String(saved.standardDailyHours));
-            setExpectedIn(saved.expectedClockIn);
-            setExpectedOut(saved.expectedClockOut);
-            setDefaultBreak(String(saved.defaultBreakMinutes));
-            setBreakStart(saved.breakStart ?? VIA_OFFICE_SCHEDULE.breakStart);
-            setLateGrace(String(saved.lateGraceMinutes));
-            setMaxAccuracy(String(saved.maximumLocationAccuracyMeters));
-            setApprovedNetworks(saved.approvedNetworkCidrs?.join(", ") ?? "");
-            setDeduplicationMinutes(String(saved.punchDeduplicationMinutes));
-            initialPolicyLoaded = true;
-            setPolicyReady(true);
-          }
-          setRevision((value) => value + 1);
+          setAttendanceRefreshFailed(false);
+          if (changed) setRevision((value) => value + 1);
         }
-      } catch (error) {
-        if (active) {
-          const message =
-            error instanceof Error ? error.message : "Attendance could not be refreshed.";
-          setAttendanceError(message);
-          toast.error(message);
-        }
+      } catch {
+        if (active) setAttendanceRefreshFailed(true);
+      } finally {
+        pendingAttendance = undefined;
       }
-      refreshing = false;
     };
-    void refresh();
-    const timer = window.setInterval(() => void refresh(), 60_000);
+    refreshAttendanceNow.current = refreshAttendance;
+    // StaffPageBoundary already loaded punches. The selected day's approved leave loads separately.
+    const timer = window.setInterval(() => {
+      if (document.hidden) return;
+      void refreshAttendance();
+    }, 60_000);
     return () => {
       active = false;
+      pendingAttendance?.abort();
+      refreshAttendanceNow.current = null;
       window.clearInterval(timer);
     };
   }, [actorContext, attendanceService]);
@@ -356,9 +341,6 @@ function AttendanceAdminContent() {
   const headOffice = attendanceService.getTrackingPolicy()?.headOfficeLocationId;
   const defaultOffice = defaultAttendanceLocation(attendanceService.getLocations(), headOffice);
   const employeeFilter = useEmployeeFilter(section === "daily" ? defaultOffice : undefined);
-  const allRecords = attendanceService
-    .getAllRecords(actorContext)
-    .filter((row) => employeeFilter.matchesEmployee(row.employeeId));
   const locations = attendanceService.getLocations();
   const clockInLocations = attendanceService.getClockInLocations();
   const siteVisits = attendanceService
@@ -413,13 +395,26 @@ function AttendanceAdminContent() {
       .filter((account) => account.employeeId)
       .map((account) => [account.employeeId!, account]),
   );
-  const remoteWorkEmployeeIds = new Set(
-    new LeaveService()
-      .getAllRequests(actorContext)
-      .filter((request) => isApprovedRemoteWork(request, date))
-      .map((request) => request.employeeId),
-  );
-  const leaveRequests = new LeaveService().getAllRequests(actorContext);
+  const actor = {
+    actorId: currentUser.id,
+    ...(currentUser.workspaceEmail ? { actorEmail: currentUser.workspaceEmail } : {}),
+    activeRole: currentUser.activeRole,
+  };
+  const isAttendanceAdmin = ["HR", "Super Admin"].includes(currentUser.activeRole);
+  const leaveQuery = useQuery({
+    queryKey: ["attendance-approved-leave", actor, date],
+    queryFn: ({ signal }) =>
+      withAbortableRequestTimeout(
+        (requestSignal) =>
+          getApprovedAttendanceLeaveOnDateFn({ signal: requestSignal, data: { actor, date } }),
+        signal,
+        "Approved leave could not be refreshed.",
+      ),
+    enabled: isAttendanceAdmin && section === "daily",
+    retry: false,
+    staleTime: 30_000,
+    refetchInterval: 60_000,
+  });
   const timeAwayQuery = useQuery({
     queryKey: [
       "attendance-approved-time-away",
@@ -427,28 +422,44 @@ function AttendanceAdminContent() {
       currentUser.activeRole,
       date.slice(0, 7),
     ],
-    queryFn: () =>
-      listTimeAwayMonthFn({
-        data: {
-          actor: {
-            actorId: currentUser.id,
-            ...(currentUser.workspaceEmail ? { actorEmail: currentUser.workspaceEmail } : {}),
-            activeRole: currentUser.activeRole,
-          },
-          month: date.slice(0, 7),
-        },
-      }),
-    enabled: policyReady && ["HR", "Super Admin"].includes(currentUser.activeRole),
+    queryFn: ({ signal }) =>
+      withAbortableRequestTimeout(
+        (requestSignal) =>
+          listTimeAwayMonthFn({ signal: requestSignal, data: { actor, month: date.slice(0, 7) } }),
+        signal,
+        "Approved time away could not be refreshed.",
+      ),
+    enabled: isAttendanceAdmin && section === "daily",
+    retry: false,
     staleTime: 30_000,
     refetchInterval: 60_000,
   });
   const approvedTimeAway = timeAwayQuery.data ?? [];
-  const dailyReady = policyReady && timeAwayQuery.isSuccess;
+  const dailyReady = leaveQuery.data !== undefined && timeAwayQuery.data !== undefined;
+  const refreshIssues = attendanceRefreshFailed || leaveQuery.isError || timeAwayQuery.isError;
+  const leaveByEmployee = new Map(leaveQuery.data?.map((row) => [row.employeeId, row]));
+  const databaseIdByEmployee = new Map(
+    employees.map((employee) => [employee.id, employee.databaseId ?? employee.id]),
+  );
+  const records = dailyReady
+    ? attendanceService.getAdminRecordsOnDate(
+        date,
+        actorContext,
+        (employeeId) =>
+          leaveByEmployee.get(databaseIdByEmployee.get(employeeId) ?? employeeId) ?? {
+            leaveFraction: 0,
+            remote: false,
+          },
+      )
+    : [];
+  const recordsOnDate = new Map<string, (typeof records)[number]>();
+  for (const record of records)
+    if (!recordsOnDate.has(record.employeeId)) recordsOnDate.set(record.employeeId, record);
   const approvedVisits = siteVisits.filter((visit) =>
     ["Approved", "Completed"].includes(visit.status),
   );
-  const dayRows = employeeService
-    .getEmployees(actorContext)
+  const dailyEmployees = dailyReady ? employeeService.getEmployees(actorContext) : [];
+  const dayRows = dailyEmployees
     .filter((employee) => {
       const account = accountsByEmployeeId.get(employee.id);
       const currentEmployee =
@@ -456,23 +467,22 @@ function AttendanceAdminContent() {
         employee.startDate <= date &&
         (!employee.terminationDate || employee.terminationDate >= date) &&
         (date !== today || !account || (account.status === "Active" && !account.archivedAt));
-      return (
-        currentEmployee ||
-        (date !== today &&
-          allRecords.some((record) => record.employeeId === employee.id && record.date === date))
-      );
+      return currentEmployee || (date !== today && recordsOnDate.has(employee.id));
     })
     .filter((employee) => employeeFilter.matchesEmployee(employee.id))
     .sort((a, b) => (a.preferredName || a.legalName).localeCompare(b.preferredName || b.legalName))
     .map((employee) => {
       const employeeDbId = employee.databaseId ?? employee.id;
-      const leaveForDay = leaveRequests.filter(
-        (request) =>
-          request.employeeId === employee.id &&
-          isEffectiveLeave(request) &&
-          isAbsenceLeave(request) &&
-          approvedLeaveCoversDate(request, date),
+      const approvedLeave = leaveByEmployee.get(employeeDbId);
+      const holiday = publicHolidayOn(selectedHolidays, date, employee.location);
+      const leaveCreditDay = isScheduledCreditDay(
+        date,
+        today,
+        calendar.workingDays,
+        Boolean(holiday),
       );
+      const leaveFraction = approvedLeave?.leaveFraction ?? 0;
+      const remote = approvedLeave?.remote ?? false;
       const visitsForDay = approvedVisits.filter(
         (visit) => visit.employeeId === employee.id && visit.date === date,
       );
@@ -480,9 +490,9 @@ function AttendanceAdminContent() {
         (away) => away.employeeId === employeeDbId && away.date === date,
       );
       const activities = [
-        ...leaveForDay.map((leave) => ({
+        ...(approvedLeave?.requests ?? []).map((leave) => ({
           kind: "Leave",
-          label: leave.policySnapshot?.name ?? "Approved leave",
+          label: leave.label,
           href: `/staff/leave-admin#request=${leave.id}`,
         })),
         ...visitsForDay.map((visit) => ({
@@ -496,30 +506,7 @@ function AttendanceAdminContent() {
           href: `/staff/time-away?date=${date}&review=${away.id}`,
         })),
       ];
-      const record = allRecords.find(
-        (item) => item.employeeId === employee.id && item.date === date,
-      );
-      const paidLeaveFraction = Math.min(
-        1,
-        leaveForDay.reduce((total, leave) => {
-          const fraction = leave.isHalfDay ? 0.5 : 1;
-          const unpaid = leave.policySnapshot.specialRequest?.unpaidByDate?.find(
-            (item) => item.date === date,
-          )?.days;
-          return (
-            total +
-            Math.max(
-              0,
-              fraction -
-                (leave.policySnapshot.specialRequest
-                  ? Math.min(fraction, Math.max(0, unpaid ?? 0))
-                  : leave.policySnapshot.isPaid
-                    ? 0
-                    : fraction),
-            )
-          );
-        }, 0),
-      );
+      const record = recordsOnDate.get(employee.id);
       const dayCredit = attendanceDayCredit({
         actualWorkHours: recordedAttendanceHours(record),
         standardDailyHours: policy.standardDailyHours,
@@ -534,18 +521,21 @@ function AttendanceAdminContent() {
         unpaidIntervals: awayForDay
           .filter((away) => away.treatment !== "Paid time")
           .map((away) => ({ startTime: away.startTime, endTime: away.endTime })),
-        paidLeaveFraction,
-        approvedRemoteWork: remoteWorkEmployeeIds.has(employee.id),
+        paidLeaveFraction: leaveCreditDay ? (approvedLeave?.paidLeaveFraction ?? 0) : 0,
+        approvedRemoteWork: remote,
       });
       // Eligibility controls inferred absence, never visibility of saved evidence.
-      const reconciled = attendanceService.reconcileDailyStatus(employee.id, date, actorContext);
+      const reconciled = attendanceService.reconcileDailyStatus(employee.id, date, actorContext, {
+        existing: record ?? null,
+        approvedLeave: { leaveFraction, remote },
+      });
       if (record) {
         const completeRealPunch =
           record.source !== "Site Visit Auto" &&
           Boolean((record.clockIn || record.clockInAt) && (record.clockOut || record.clockOutAt));
         const status =
-          !completeRealPunch && leaveForDay.length
-            ? approvedLeaveFraction(leaveForDay, date) >= 1
+          !completeRealPunch && leaveFraction > 0
+            ? leaveFraction >= 1
               ? "On Leave"
               : "Half-day Leave"
             : (reconciled?.status ?? record.status);
@@ -558,7 +548,7 @@ function AttendanceAdminContent() {
             { ...record, status },
             date,
             today,
-            remoteWorkEmployeeIds.has(employee.id),
+            remote,
             visitsForDay.length > 0,
             awayForDay.length > 0,
           ),
@@ -575,7 +565,7 @@ function AttendanceAdminContent() {
             { status: "Not tracked" },
             date,
             today,
-            remoteWorkEmployeeIds.has(employee.id),
+            remote,
             visitsForDay.length > 0,
             awayForDay.length > 0,
           ),
@@ -592,15 +582,16 @@ function AttendanceAdminContent() {
         date,
         status: dailyAttendanceStatus(
           {
-            status: leaveForDay.length
-              ? approvedLeaveFraction(leaveForDay, date) >= 1
-                ? "On Leave"
-                : "Half-day Leave"
-              : (reconciled?.status ?? "Absent"),
+            status:
+              leaveFraction > 0
+                ? leaveFraction >= 1
+                  ? "On Leave"
+                  : "Half-day Leave"
+                : (reconciled?.status ?? "Absent"),
           },
           date,
           today,
-          remoteWorkEmployeeIds.has(employee.id),
+          remote,
           visitsForDay.length > 0,
           awayForDay.length > 0,
         ),
@@ -1146,21 +1137,27 @@ function AttendanceAdminContent() {
               </button>
             ))}
           </div>
-          {!dailyReady && (
+          {(!dailyReady || refreshIssues) && (
             <div
-              role={attendanceError ? "alert" : "status"}
-              className="rounded-xl border p-4 text-sm"
+              role="status"
+              className="flex flex-wrap items-center gap-3 rounded-xl border p-4 text-sm"
             >
-              {attendanceError ||
-                (timeAwayQuery.isError
-                  ? "Approved time away could not be loaded. Refresh before relying on this list."
-                  : "Checking attendance and approved activities…")}
-              {attendanceError && (
+              <span>
+                {refreshIssues
+                  ? dailyReady
+                    ? "Some data couldn’t refresh. Showing the last loaded attendance."
+                    : "Approved activities couldn’t load. Retry to complete this view."
+                  : "Checking approved activities…"}
+              </span>
+              {refreshIssues && (
                 <Button
                   variant="outline"
                   size="sm"
-                  className="ml-3"
-                  onClick={() => window.location.reload()}
+                  onClick={() => {
+                    if (attendanceRefreshFailed) refreshAttendanceNow.current?.();
+                    if (leaveQuery.isError) void leaveQuery.refetch();
+                    if (timeAwayQuery.isError) void timeAwayQuery.refetch();
+                  }}
                 >
                   Retry
                 </Button>
@@ -1172,12 +1169,7 @@ function AttendanceAdminContent() {
               Not clocked in means no punch is recorded yet; it is not a confirmed absence.
             </p>
           )}
-          {timeAwayQuery.isError && (
-            <p role="alert" className="text-sm text-destructive">
-              Approved time away could not be loaded. Refresh before relying on this list.
-            </p>
-          )}
-          {policyReady && !attendanceService.getTrackingPolicy() && (
+          {!attendanceService.getTrackingPolicy() && (
             <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border bg-card p-4">
               <p className="text-sm">
                 Head Office tracking needs setup. Saved punches are shown; absence checks are off.
@@ -1343,14 +1335,12 @@ function AttendanceAdminContent() {
                             : "—"}
                         </TableCell>
                         <TableCell className="text-right">
-                          {allRecords.some((record) => record.id === row.id) && (
+                          {records.some((record) => record.id === row.id) && (
                             <Button
                               variant="ghost"
                               size="sm"
                               onClick={() => {
-                                const storedRecord = allRecords.find(
-                                  (record) => record.id === row.id,
-                                );
+                                const storedRecord = records.find((record) => record.id === row.id);
                                 if (!storedRecord) return;
                                 if (storedRecord.officeExceptionLabel) {
                                   toast.info(
@@ -1405,7 +1395,7 @@ function AttendanceAdminContent() {
               </CardTitle>
             </CardHeader>
             <CardContent>
-              {!dailyReady ? (
+              {timeAwayQuery.data === undefined ? (
                 <p className="text-sm text-muted-foreground">Monthly totals are loading.</p>
               ) : monthlyActivity.length ? (
                 <div className="overflow-x-auto">
@@ -2247,7 +2237,7 @@ function AttendanceAdminContent() {
                   the day.
                 </AlertDescription>
               </Alert>
-              <Button className="sm:col-span-2" onClick={savePolicy} disabled={!policyReady}>
+              <Button className="sm:col-span-2" onClick={savePolicy}>
                 Save Attendance Policy
               </Button>
             </CardContent>

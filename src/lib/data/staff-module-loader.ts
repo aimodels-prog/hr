@@ -1,7 +1,7 @@
 import { STAFF_MODULE_DEPENDENCIES, type StaffModule } from "./staff-module-plan.ts";
 
 export type ModuleState = { status: "loading" | "ready" | "error"; error?: string };
-type Load = (module: StaffModule, canCommit: () => boolean) => Promise<void>;
+type Load = (module: StaffModule, canCommit: () => boolean, signal: AbortSignal) => Promise<void>;
 
 /** Session/role-owned cache coordinator. A failed or stalled module never blocks its neighbours. */
 export class StaffModuleLoader {
@@ -54,6 +54,7 @@ export class StaffModuleLoader {
               }
               this.running++;
               let valid = true;
+              const controller = new AbortController();
               const finish = (outcome: { ok: true } | { ok: false; error: unknown }) => {
                 if (!valid) return;
                 valid = false;
@@ -64,20 +65,22 @@ export class StaffModuleLoader {
                 if (outcome.ok) resolve();
                 else reject(outcome.error);
               };
-              const cancel = () => finish({ ok: false, error: new Error("Workspace changed.") });
+              const cancel = () => {
+                finish({ ok: false, error: new Error("Workspace changed.") });
+                controller.abort();
+              };
               this.cancelActive.add(cancel);
-              const timer = setTimeout(
-                () =>
-                  finish({
-                    ok: false,
-                    error: new Error(
-                      `${module[0]!.toUpperCase()}${module.slice(1)} took too long to load. Try again.`,
-                    ),
-                  }),
-                this.timeoutMs,
-              );
+              const timer = setTimeout(() => {
+                finish({
+                  ok: false,
+                  error: new Error(
+                    `${module === "attendanceAdministration" ? "Attendance" : `${module[0]!.toUpperCase()}${module.slice(1)}`} took too long to load. Try again.`,
+                  ),
+                });
+                controller.abort();
+              }, this.timeoutMs);
               Promise.resolve()
-                .then(() => this.load(module, () => valid && !this.disposed))
+                .then(() => this.load(module, () => valid && !this.disposed, controller.signal))
                 .then(
                   () => finish({ ok: true }),
                   (error: unknown) => finish({ ok: false, error }),

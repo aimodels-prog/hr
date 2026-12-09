@@ -3,6 +3,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { LeaveCalendarLabel, LeaveCalendarLegend } from "@/components/leave/leave-calendar-labels";
 import {
   historicalLeaveMonths,
+  VIA_TIMESHEET_HISTORY_START,
   type HistoricalLeaveDay,
 } from "@/lib/data/historical-leave-calendar";
 import type { LeaveRequest } from "@/lib/data/leave-types";
@@ -67,7 +68,13 @@ export function HistoricalLeaveCalendar({
   const currentUser = useCurrentUser();
   const { data: holidayCalendar = [] } = usePublicHolidays();
   const months = useMemo(
-    () => historicalLeaveMonths({ leaveRequests, periods, asOfDate }),
+    () =>
+      historicalLeaveMonths({
+        leaveRequests,
+        periods,
+        asOfDate,
+        earliestDate: VIA_TIMESHEET_HISTORY_START,
+      }),
     [leaveRequests, periods, asOfDate],
   );
   const [selectedMonth, setSelectedMonth] = useState("");

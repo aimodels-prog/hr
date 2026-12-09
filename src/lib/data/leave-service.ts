@@ -91,7 +91,11 @@ export class LeaveService {
   }
 
   /** PostgreSQL is authoritative; these collections are a read-only compatibility projection. */
-  async hydrateCompatibilityCache(context: ActorContext, canCommit = () => true): Promise<void> {
+  async hydrateCompatibilityCache(
+    context: ActorContext,
+    canCommit = () => true,
+    signal?: AbortSignal,
+  ): Promise<void> {
     if (typeof window === "undefined") return;
     const { storage } = getApplicationDataServices();
     const employees = storage.readCollection<Employee & { databaseId?: string }>("employees");
@@ -103,7 +107,10 @@ export class LeaveService {
       users.filter((item) => item.databaseId).map((item) => [item.databaseId!, item.id]),
     );
     const { getLeaveSnapshotFn } = await import("../server-functions/leave.server.ts");
-    const snapshot = await getLeaveSnapshotFn({ data: { actor: await this.serverActor(context) } });
+    const snapshot = await getLeaveSnapshotFn({
+      data: { actor: await this.serverActor(context) },
+      ...(signal ? { signal } : {}),
+    });
     if (!canCommit()) return;
     const mapEmployee = (id: string) => employeeIdMap.get(id) ?? id;
     storage.writeCollection("leave_policies", snapshot.policies);

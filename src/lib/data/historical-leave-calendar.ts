@@ -1,6 +1,9 @@
 import { leaveCalendarEvent, type CalendarLeaveRequest } from "./leave-calendar-labels.ts";
 import type { TimesheetPeriod } from "./timesheet-types.ts";
 
+/** Older leave remains in Leave; VIA's timesheet workspace starts on 1 November 2026. */
+export const VIA_TIMESHEET_HISTORY_START = "2026-11-01";
+
 export type HistoricalLeaveSource = CalendarLeaveRequest;
 export type HistoricalLeaveEvent = NonNullable<ReturnType<typeof leaveCalendarEvent>>;
 
@@ -64,10 +67,12 @@ export function historicalLeaveMonths({
   leaveRequests,
   periods,
   asOfDate,
+  earliestDate,
 }: {
   leaveRequests: readonly HistoricalLeaveSource[];
   periods: readonly Pick<TimesheetPeriod, "startDate" | "endDate">[];
   asOfDate: string;
+  earliestDate?: string;
 }): HistoricalLeaveMonth[] {
   if (!validDate(asOfDate)) return [];
   const byMonth = new Map<string, Map<string, HistoricalLeaveEvent[]>>();
@@ -80,6 +85,7 @@ export function historicalLeaveMonths({
     if (request.endDate < request.startDate) continue;
 
     for (const date of approvedDates(request, asOfDate)) {
+      if (earliestDate && date < earliestDate) continue;
       const month = date.slice(0, 7);
       if (periods.some((period) => period.startDate <= date && period.endDate >= date)) continue;
       const dates = byMonth.get(month) ?? new Map<string, HistoricalLeaveEvent[]>();

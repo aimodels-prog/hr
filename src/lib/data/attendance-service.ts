@@ -10,6 +10,7 @@ import { getMasterDataRepository } from "./master-data.ts";
 import { LocalRepository, type NewRecord } from "./repository.ts";
 import { SettingsService, syncWorkingHoursCompatibilityCache } from "./settings-service.ts";
 import { isAttendanceTracked, type AttendanceTrackingPolicy } from "./attendance-tracking.ts";
+import type { VersionedStorageService } from "./storage.ts";
 import {
   attendanceBreakMinutes,
   flexibleAttendanceSchedule as flexibleOfficeSchedule,
@@ -115,6 +116,11 @@ export function distanceInMeters(
   return radius * 2 * Math.atan2(Math.sqrt(haversine), Math.sqrt(1 - haversine));
 }
 
+const attendanceProjections = new WeakMap<
+  VersionedStorageService,
+  { actorKey: string; version: string }
+>();
+
 export class AttendanceService {
   private readonly recordRepo: LocalRepository<AttendanceRecord>;
   private readonly correctionRepo: LocalRepository<AttendanceCorrection>;
@@ -202,16 +208,32 @@ export class AttendanceService {
     return databaseId;
   }
 
-  async hydrateFromDatabase(context: ActorContext, canCommit = () => true): Promise<void> {
-    if (typeof window === "undefined") return;
-    const { listAttendanceFn } = await import("../server-functions/attendance.server.ts");
-    const snapshot = await listAttendanceFn({ data: { actor: this.serverActor(context) } });
-    if (!canCommit()) return;
-    getApplicationDataServices().storage.writeCollection(
-      "attendanceTracking",
-      snapshot.tracking ? [snapshot.tracking] : [],
-    );
+  async hydrateFromDatabase(
+    context: ActorContext,
+    canCommit = () => true,
+    signal?: AbortSignal,
+    onlyIfChanged = false,
+  ): Promise<boolean> {
+    if (typeof window === "undefined") return false;
     const { storage } = getApplicationDataServices();
+    const actor = this.serverActor(context);
+    const lastProjection = attendanceProjections.get(storage);
+    const actorKey = JSON.stringify(actor);
+    const knownVersion =
+      onlyIfChanged && lastProjection?.actorKey === actorKey ? lastProjection.version : undefined;
+    const { listAttendanceFn } = await import("../server-functions/attendance.server.ts");
+    const { snapshot, version } = await listAttendanceFn({
+      data: { actor, ...(knownVersion ? { knownVersion } : {}) },
+      ...(signal ? { signal } : {}),
+    });
+    // A slow background response must not replace a projection refreshed by an edit.
+    if (
+      !canCommit() ||
+      !snapshot ||
+      (onlyIfChanged && lastProjection !== attendanceProjections.get(storage))
+    )
+      return false;
+    storage.writeCollection("attendanceTracking", snapshot.tracking ? [snapshot.tracking] : []);
     const employeeMap = new Map(
       storage
         .readCollection<Employee>("employees")
@@ -231,26 +253,41 @@ export class AttendanceService {
     const iso = (value: Date | string) =>
       value instanceof Date ? value.toISOString() : new Date(value).toISOString();
     const optionalIso = (value: Date | string | null) => (value ? iso(value) : undefined);
-    const localTime = (value: string | null) =>
-      value
-        ? new Date(value).toLocaleTimeString([], {
-            timeZone: snapshot.timezone,
-            hour: "2-digit",
-            minute: "2-digit",
-            hour12: false,
-          })
-        : undefined;
+    const clockFormatter = new Intl.DateTimeFormat([], {
+      timeZone: snapshot.timezone,
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    });
+    const localTime = (value: string | null) => {
+      if (!value) return undefined;
+      const timestamp = Date.parse(value);
+      return Number.isFinite(timestamp) ? clockFormatter.format(timestamp) : undefined;
+    };
     const scopedEmployeeIds = new Set(snapshot.employeeIds.map((id) => employeeMap.get(id) ?? id));
 
     const existingRecords = storage.readCollection<AttendanceRecord>("attendanceRecords");
+    const existingByDatabaseId = new Map<string, number>();
+    const existingByDay = new Map<string, number>();
+    existingRecords.forEach((record, index) => {
+      const key = `${record.employeeId}:${record.date}`;
+      if (record.databaseId && !existingByDatabaseId.has(record.databaseId))
+        existingByDatabaseId.set(record.databaseId, index);
+      if (!existingByDay.has(key)) existingByDay.set(key, index);
+    });
     const recordIdMap = new Map<string, string>();
     const compatibleRecords = snapshot.records.map((row): AttendanceRecord => {
       const employeeId = employeeMap.get(row.employeeId) ?? row.employeeId;
-      const existing = existingRecords.find(
-        (item) =>
-          item.databaseId === row.id || (item.employeeId === employeeId && item.date === row.date),
-      );
+      const existing =
+        existingRecords[
+          Math.min(
+            existingByDatabaseId.get(row.id) ?? Infinity,
+            existingByDay.get(`${employeeId}:${row.date}`) ?? Infinity,
+          )
+        ];
       const id = existing?.id ?? row.id;
+      const clockIn = localTime(row.clockInAt);
+      const clockOut = localTime(row.clockOutAt);
       recordIdMap.set(row.id, id);
       return {
         id,
@@ -263,8 +300,8 @@ export class AttendanceService {
         ...(row.shiftId ? { shiftId: row.shiftId } : {}),
         ...(row.expectedClockIn ? { expectedClockIn: row.expectedClockIn } : {}),
         ...(row.expectedClockOut ? { expectedClockOut: row.expectedClockOut } : {}),
-        ...(localTime(row.clockInAt) ? { clockIn: localTime(row.clockInAt) } : {}),
-        ...(localTime(row.clockOutAt) ? { clockOut: localTime(row.clockOutAt) } : {}),
+        ...(clockIn ? { clockIn } : {}),
+        ...(clockOut ? { clockOut } : {}),
         ...(row.clockInAt ? { clockInAt: row.clockInAt } : {}),
         ...(row.clockOutAt ? { clockOutAt: row.clockOutAt } : {}),
         breakMinutes: row.breakMinutes,
@@ -488,7 +525,8 @@ export class AttendanceService {
         },
       ]);
     }
-    window.dispatchEvent(new CustomEvent("via_hr:data_changed"));
+    attendanceProjections.set(storage, { actorKey, version });
+    return true;
   }
 
   async clockAsync(
@@ -1077,6 +1115,18 @@ export class AttendanceService {
     return this.recordRepo.list().map((record) => this.presentRecord(record));
   }
 
+  getAdminRecordsOnDate(
+    date: string,
+    context: ActorContext,
+    approvedLeave: (employeeId: string) => { leaveFraction: number; remote: boolean },
+  ): AttendanceRecord[] {
+    this.requireAdmin(context, "view daily attendance records");
+    return this.recordRepo
+      .list()
+      .filter((record) => record.date === date)
+      .map((record) => this.presentRecord(record, approvedLeave(record.employeeId)));
+  }
+
   getRecordsForEmployee(employeeId: string, context: ActorContext): AttendanceRecord[] {
     this.requireEmployeeRead(employeeId, context, "view this employee's attendance records");
     return this.recordRepo
@@ -1532,9 +1582,13 @@ export class AttendanceService {
     employeeId: string,
     targetDate: string,
     context: ActorContext,
+    input?: {
+      existing: AttendanceRecord | null;
+      approvedLeave?: { leaveFraction: number; remote: boolean } | undefined;
+    },
   ): Partial<AttendanceRecord> | null {
     this.requireEmployeeRead(employeeId, context, "reconcile this employee's attendance status");
-    const existing = this.findRecord(employeeId, targetDate);
+    const existing = input ? input.existing : this.findRecord(employeeId, targetDate);
     if (
       existing?.clockIn ||
       existing?.clockOut ||
@@ -1542,13 +1596,20 @@ export class AttendanceService {
       existing?.status === "Correction Pending"
     )
       return null;
-    const leaveRequests = new LeaveService()
-      .getAllRequests(SYSTEM_CONTEXT)
-      .filter((request) => request.employeeId === employeeId);
-    const leaveFraction = approvedLeaveFraction(leaveRequests, targetDate);
+    const approvedLeave = input?.approvedLeave;
+    const leaveRequests = approvedLeave
+      ? []
+      : new LeaveService()
+          .getAllRequests(SYSTEM_CONTEXT)
+          .filter((request) => request.employeeId === employeeId);
+    const leaveFraction =
+      approvedLeave?.leaveFraction ?? approvedLeaveFraction(leaveRequests, targetDate);
     if (leaveFraction === 1) return { status: "On Leave" };
     if (leaveFraction > 0) return { status: "Half-day Leave" };
-    if (leaveRequests.some((request) => isApprovedRemoteWork(request, targetDate)))
+    if (
+      approvedLeave?.remote ??
+      leaveRequests.some((request) => isApprovedRemoteWork(request, targetDate))
+    )
       return { status: "Not tracked" };
     if (existing && !["On Leave", "Half-day Leave"].includes(existing.status)) return null;
     if (!this.isTrackingRequired(employeeId, targetDate)) return { status: "Not tracked" };
@@ -2400,7 +2461,10 @@ export class AttendanceService {
     return this.calculateStatus(record);
   }
 
-  private presentRecord(record: AttendanceRecord): AttendanceRecord {
+  private presentRecord(
+    record: AttendanceRecord,
+    approvedLeave?: { leaveFraction: number; remote: boolean },
+  ): AttendanceRecord {
     if (record.officeExceptionLabel)
       return { ...record, status: "Present", isLate: false, isEarlyDeparture: false };
     if (
@@ -2409,11 +2473,10 @@ export class AttendanceService {
       record.status !== "Correction Pending" &&
       record.status !== "Corrected"
     ) {
-      const status = this.reconcileDailyStatus(
-        record.employeeId,
-        record.date,
-        SYSTEM_CONTEXT,
-      )?.status;
+      const status = this.reconcileDailyStatus(record.employeeId, record.date, SYSTEM_CONTEXT, {
+        existing: record,
+        approvedLeave,
+      })?.status;
       if (status)
         return {
           ...record,

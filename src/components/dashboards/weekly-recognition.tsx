@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { ChevronLeft, ChevronRight, Star, Trophy } from "lucide-react";
+import { ChevronLeft, ChevronRight, Clock3, Star, Trophy } from "lucide-react";
 import { useCurrentUser } from "@/lib/auth";
 import { getWeeklyRecognitionFn } from "@/lib/server-functions/weekly-recognition.server";
 import { AttendanceLeaderboardSettings } from "./attendance-leaderboard-settings";
@@ -127,10 +127,14 @@ function RankRow({ entry }: { entry: LeaderboardEntry }) {
 export function AttendanceLeaderboard() {
   const { activeRole } = useCurrentUser();
   const [period, setPeriod] = useState<LeaderboardPeriod>("week");
+  const [view, setView] = useState<"office" | "credited">("office");
   const [month, setMonth] = useState<string>();
   const query = useRecognition("team", period, period === "month" ? month : undefined);
   const team = query.data?.scope === "team" ? query.data : undefined;
   const result = query.isPlaceholderData ? undefined : team?.leaderboard;
+  const credited = result ? team?.credited : undefined;
+  const creditedThrough = result ? team?.through : undefined;
+  const shownWindow = view === "credited" && result ? team?.creditedWindow : result;
   const monthValue = month ?? team?.currentMonth;
   const currentMonth = team?.currentMonth;
   const earliestMonth = team?.earliestMonth ?? "1900-01";
@@ -192,7 +196,10 @@ export function AttendanceLeaderboard() {
                 key={value}
                 type="button"
                 aria-pressed={period === value}
-                onClick={() => setPeriod(value)}
+                onClick={() => {
+                  setPeriod(value);
+                  if (value === "year") setView("credited");
+                }}
                 className={`min-h-10 rounded-lg px-3 text-sm font-semibold focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white ${period === value ? "bg-white text-[#07558b] shadow-sm" : "text-white hover:bg-white/15"}`}
               >
                 {titles[value]}
@@ -203,6 +210,29 @@ export function AttendanceLeaderboard() {
         </div>
       </header>
       <div className="space-y-3 p-3 sm:px-6 sm:py-4">
+        <div
+          role="group"
+          aria-label="Attendance view"
+          className="grid grid-cols-2 gap-1 rounded-xl border bg-muted/60 p-1 sm:inline-grid"
+        >
+          {(
+            [
+              { id: "office", label: "Office attendance", Icon: Trophy },
+              { id: "credited", label: "Total credited hours", Icon: Clock3 },
+            ] as const
+          ).map(({ id, label, Icon }) => (
+            <button
+              key={id}
+              type="button"
+              aria-pressed={view === id}
+              onClick={() => setView(id)}
+              className={`flex min-h-10 items-center justify-center gap-2 rounded-lg px-2 py-2 text-center text-sm font-semibold focus-visible:outline-2 focus-visible:outline-primary sm:px-4 ${view === id ? "bg-card text-primary shadow-sm" : "text-muted-foreground hover:text-foreground"}`}
+            >
+              <Icon aria-hidden="true" className="size-4 shrink-0" />
+              {label}
+            </button>
+          ))}
+        </div>
         {period === "month" && monthValue && currentMonth ? (
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div
@@ -239,9 +269,9 @@ export function AttendanceLeaderboard() {
               </button>
             </div>
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-              {result && (
+              {shownWindow && (
                 <p className="text-xs font-semibold text-muted-foreground">
-                  {windowLabel(period, result)}
+                  {windowLabel(period, shownWindow)}
                 </p>
               )}
               {canGoForward && (
@@ -256,21 +286,21 @@ export function AttendanceLeaderboard() {
             </div>
           </div>
         ) : (
-          result && (
+          shownWindow && (
             <p className="text-right text-xs font-semibold text-muted-foreground">
-              {windowLabel(period, result)}
+              {windowLabel(period, shownWindow)}
             </p>
           )
         )}
         <div aria-live="polite" className="space-y-3">
           {(query.isPending || (query.isPlaceholderData && query.isFetching)) && (
             <p role="status" className="py-2 text-sm text-muted-foreground">
-              Loading rankings…
+              {view === "office" ? "Loading rankings…" : "Loading credited hours…"}
             </p>
           )}
           {query.isError && (
             <div role="alert" className="flex flex-wrap items-center gap-2 text-sm">
-              Rankings couldn’t load.
+              {view === "office" ? "Rankings couldn’t load." : "Credited hours couldn’t load."}
               <button
                 type="button"
                 className="rounded-lg border bg-card px-3 py-2 font-semibold"
@@ -280,105 +310,108 @@ export function AttendanceLeaderboard() {
               </button>
             </div>
           )}
-          {result && !leaders.length && (
-            <p className="rounded-xl border bg-card p-4 text-sm">
-              No ranked attendance for this period yet.
-            </p>
-          )}
-          {leaders.length > 0 && (
+          {view === "credited" && credited && creditedThrough && (
             <section
-              aria-label={leaders.length === 1 ? `${names[period]} leader` : "Joint leaders"}
-              className="relative grid grid-cols-[auto_minmax(0,1fr)] items-start gap-3 overflow-hidden rounded-xl border border-[#dfbe74] bg-gradient-to-r from-[#fff0c6] to-[#fffcf4] p-3 text-[#513609] sm:gap-4 sm:p-4 dark:border-amber-800 dark:from-[#453015] dark:to-[#211b14] dark:text-amber-50"
+              aria-label="My credited hours"
+              className="rounded-xl border border-sky-200 bg-gradient-to-br from-card to-sky-100/60 p-4 dark:border-sky-900 dark:to-sky-950/50 sm:p-5"
             >
-              <span className="grid size-10 shrink-0 place-items-center rounded-xl bg-[#8b5709] text-white sm:size-12">
-                <Trophy aria-hidden="true" className="size-5 sm:size-6" />
-              </span>
-              <div className="min-w-0">
-                <h3 className="text-xs font-bold tracking-wide uppercase">
-                  {leaders.length === 1 ? `${names[period]} leader` : "Joint leaders"}
-                </h3>
-                <ul className="mt-0.5 space-y-1">
-                  {leaders.map((entry, index) => (
-                    <li
-                      key={index}
-                      className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 font-semibold"
-                    >
-                      <span className="min-w-0 text-lg sm:text-2xl">
-                        <LeaderboardName entry={entry} />
-                      </span>
-                      <span className="shrink-0 text-base tabular-nums sm:text-xl">
-                        {formatRecognitionDuration(entry.durationMs)}
-                      </span>
-                    </li>
-                  ))}
-                </ul>
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <h3 className="font-semibold">My credited hours</h3>
+                <span className="text-xs text-muted-foreground">
+                  Through {shortDate.format(noonUtc(creditedThrough))} {creditedThrough.slice(0, 4)}
+                </span>
               </div>
+              <dl className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4">
+                {[
+                  { label: "Work", milliseconds: credited.workMs },
+                  { label: "Approved paid leave", milliseconds: credited.paidLeaveMs },
+                  { label: "Other paid time", milliseconds: credited.otherCreditMs },
+                  { label: "Total credited", milliseconds: credited.totalMs },
+                ].map(({ label, milliseconds }, index) => (
+                  <div
+                    key={label}
+                    className={`rounded-lg border px-3 py-2.5 ${index === 3 ? "border-sky-800 bg-[#07558b] text-white" : "bg-card"}`}
+                  >
+                    <dt className="text-xs font-medium opacity-85">{label}</dt>
+                    <dd className="mt-1 text-lg font-bold tabular-nums">
+                      {milliseconds ? formatRecognitionDuration(milliseconds) : "0h"}
+                    </dd>
+                  </div>
+                ))}
+              </dl>
             </section>
           )}
-          {podium.length > 0 && (
-            <ol aria-label="Next positions" className="divide-y divide-border/80">
-              {podium.map((entry, index) => (
-                <RankRow key={index} entry={entry} />
-              ))}
-            </ol>
-          )}
-          {result?.own && (
-            <p className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-xl border border-primary/20 bg-card px-3 py-2 text-sm text-primary">
-              <span className="font-semibold">You · #{result.own.rank}</span>
-              {result.own.paidLeaveDurationMs && (
-                <span className="text-xs text-muted-foreground">
-                  Includes {formatRecognitionDuration(result.own.paidLeaveDurationMs)} annual leave
-                </span>
+          {view === "office" && (
+            <>
+              {result && !leaders.length && (
+                <p className="rounded-xl border bg-card p-4 text-sm">
+                  No ranked attendance for this period yet.
+                </p>
               )}
-              <span className="ml-auto font-semibold tabular-nums">
-                {formatRecognitionDuration(result.own.durationMs)}
-              </span>
-            </p>
-          )}
-          {result?.ownUnranked && (
-            <p className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-xl border border-primary/20 bg-card px-3 py-2 text-sm">
-              <span className="font-semibold">You · Not ranked</span>
-              <span className="ml-auto tabular-nums">
-                {formatRecognitionDuration(result.ownUnranked.durationMs)} annual leave
-              </span>
-            </p>
-          )}
-          {result && !result.own && !result.ownUnranked && leaders.length > 0 && (
-            <p className="rounded-xl border bg-card px-3 py-2 text-sm text-muted-foreground">
-              You don’t have a rank for this period.
-            </p>
-          )}
-          {result && result.unranked.length > 0 && (
-            <details className="rounded-xl border bg-card px-3 py-2 text-sm">
-              <summary className="font-semibold">Not ranked ({result.unranked.length})</summary>
-              <ul className="mt-2 divide-y">
-                {result.unranked.map((entry, index) => (
-                  <li
-                    key={entry.profileId ?? index}
-                    className="flex items-baseline justify-between gap-3 py-2"
-                  >
-                    <LeaderboardName entry={entry} />
-                    {canManage && (
-                      <span className="tabular-nums">
-                        {formatRecognitionDuration(entry.durationMs)} annual leave
-                      </span>
-                    )}
-                  </li>
-                ))}
-              </ul>
-            </details>
-          )}
-          {canManage && more.length > 0 && (
-            <details className="rounded-xl border bg-card p-2 text-sm">
-              <summary className="rounded-lg p-1 font-semibold text-primary">
-                {period === "week" ? "More staff over 40 hours" : "More rankings"} ({more.length})
-              </summary>
-              <ol className="mt-1 divide-y">
-                {more.map((entry, index) => (
-                  <RankRow key={index} entry={entry} />
-                ))}
-              </ol>
-            </details>
+              {leaders.length > 0 && (
+                <section
+                  aria-label={leaders.length === 1 ? `${names[period]} leader` : "Joint leaders"}
+                  className="relative grid grid-cols-[auto_minmax(0,1fr)] items-start gap-3 overflow-hidden rounded-xl border border-[#dfbe74] bg-gradient-to-r from-[#fff0c6] to-[#fffcf4] p-3 text-[#513609] sm:gap-4 sm:p-4 dark:border-amber-800 dark:from-[#453015] dark:to-[#211b14] dark:text-amber-50"
+                >
+                  <span className="grid size-10 shrink-0 place-items-center rounded-xl bg-[#8b5709] text-white sm:size-12">
+                    <Trophy aria-hidden="true" className="size-5 sm:size-6" />
+                  </span>
+                  <div className="min-w-0">
+                    <h3 className="text-xs font-bold tracking-wide uppercase">
+                      {leaders.length === 1 ? `${names[period]} leader` : "Joint leaders"}
+                    </h3>
+                    <ul className="mt-0.5 space-y-1">
+                      {leaders.map((entry, index) => (
+                        <li
+                          key={index}
+                          className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 font-semibold"
+                        >
+                          <span className="min-w-0 text-lg sm:text-2xl">
+                            <LeaderboardName entry={entry} />
+                          </span>
+                          <span className="shrink-0 text-base tabular-nums sm:text-xl">
+                            {formatRecognitionDuration(entry.durationMs)}
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                </section>
+              )}
+              {podium.length > 0 && (
+                <ol aria-label="Next positions" className="divide-y divide-border/80">
+                  {podium.map((entry, index) => (
+                    <RankRow key={index} entry={entry} />
+                  ))}
+                </ol>
+              )}
+              {result?.own && (
+                <p className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-xl border border-primary/20 bg-card px-3 py-2 text-sm text-primary">
+                  <span className="font-semibold">You · #{result.own.rank}</span>
+                  <span className="ml-auto font-semibold tabular-nums">
+                    {formatRecognitionDuration(result.own.durationMs)}
+                  </span>
+                </p>
+              )}
+              {result && !result.own && leaders.length > 0 && (
+                <p className="rounded-xl border bg-card px-3 py-2 text-sm text-muted-foreground">
+                  You don’t have a rank for this period.
+                </p>
+              )}
+              {canManage && more.length > 0 && (
+                <details className="rounded-xl border bg-card p-2 text-sm">
+                  <summary className="rounded-lg p-1 font-semibold text-primary">
+                    {period === "week" ? "More staff over 40 hours" : "More rankings"} (
+                    {more.length})
+                  </summary>
+                  <ol className="mt-1 divide-y">
+                    {more.map((entry, index) => (
+                      <RankRow key={index} entry={entry} />
+                    ))}
+                  </ol>
+                </details>
+              )}
+            </>
           )}
         </div>
       </div>

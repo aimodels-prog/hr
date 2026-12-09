@@ -5,12 +5,15 @@ export async function hydrateStaffModule(
   module: StaffModule,
   actor: ActorContext,
   canCommit: () => boolean,
+  signal?: AbortSignal,
 ): Promise<void> {
   if (!canCommit()) return;
   switch (module) {
-    case "attendance": {
+    case "attendance":
+    case "attendanceAdministration": {
       const { AttendanceService } = await import("./attendance-service.ts");
-      return new AttendanceService().hydrateFromDatabase(actor, canCommit);
+      await new AttendanceService().hydrateFromDatabase(actor, canCommit, signal);
+      return;
     }
     case "lifecycle": {
       const { OnboardingService } = await import("./onboarding-service.ts");
@@ -18,7 +21,7 @@ export async function hydrateStaffModule(
     }
     case "leave": {
       const { LeaveService } = await import("./leave-service.ts");
-      return new LeaveService().hydrateCompatibilityCache(actor, canCommit);
+      return new LeaveService().hydrateCompatibilityCache(actor, canCommit, signal);
     }
     case "timesheets": {
       const { TimesheetService } = await import("./timesheet-service.ts");

@@ -23,3 +23,22 @@ test("a stalled terminal read times out and does not block a subsequent retry", 
   ]);
   finish(["obsolete result"]);
 });
+
+test("a timed-out refresh cancels its network request without cancelling a successful refresh", async () => {
+  const stalled = new AbortController();
+  const request = new Promise<never>((_, reject) => {
+    stalled.signal.addEventListener("abort", () => reject(stalled.signal.reason), { once: true });
+  });
+  await assert.rejects(
+    withRequestTimeout(request, "Attendance refresh timed out", 5, () => stalled.abort()),
+    /Attendance refresh timed out/,
+  );
+  assert.equal(stalled.signal.aborted, true);
+
+  const successful = new AbortController();
+  assert.equal(
+    await withRequestTimeout(Promise.resolve("fresh data"), "timeout", 5, () => successful.abort()),
+    "fresh data",
+  );
+  assert.equal(successful.signal.aborted, false);
+});

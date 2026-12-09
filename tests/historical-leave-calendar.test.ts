@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   historicalLeaveMonths,
+  VIA_TIMESHEET_HISTORY_START,
   type HistoricalLeaveSource,
 } from "../src/lib/data/historical-leave-calendar.ts";
 
@@ -52,6 +53,27 @@ test("historical calendar keeps approved dates and original leave types, with re
   assert.deepEqual(days.get("2025-10-16")!.events, []);
   assert.deepEqual(days.get("2025-10-17")!.events, []);
   assert.equal(months[0]!.days.length, 31);
+});
+
+test("the VIA timesheet workspace hides September and October without changing underlying leave", () => {
+  const leaveRequests = [
+    leave("2026-09-15", "2026-09-20", "Annual Leave"),
+    leave("2026-10-29", "2026-11-02", "Remote Work", "Remote"),
+  ];
+  const input = { leaveRequests, periods: [], asOfDate: "2026-11-12" };
+  const visible = historicalLeaveMonths({ ...input, earliestDate: VIA_TIMESHEET_HISTORY_START });
+  assert.deepEqual(
+    visible.map(({ month }) => month),
+    ["2026-11"],
+  );
+  assert.deepEqual(
+    visible[0]?.days.filter(({ events }) => events.length > 0).map(({ date }) => date),
+    ["2026-11-01", "2026-11-02"],
+  );
+  assert.deepEqual(
+    historicalLeaveMonths(input).map(({ month }) => month),
+    ["2026-11", "2026-10", "2026-09"],
+  );
 });
 
 test("historical calendar excludes dates already represented by generated timesheet periods", () => {

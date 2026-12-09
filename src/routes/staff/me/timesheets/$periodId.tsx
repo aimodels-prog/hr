@@ -640,10 +640,14 @@ function TimesheetEntryRoute() {
                     day?.holidayHours ?? 0,
                   );
                 const worked = day?.timesheetWorkHours ?? 0;
+                const paidAbsence = paid + holidayHours(date);
                 const credit = Number(
                   (
                     worked +
-                    Math.min(paid + holidayHours(date), Math.max(0, dailyWorkTarget - worked))
+                    Math.min(
+                      paidAbsence,
+                      Math.max(0, Math.max(dailyWorkTarget, paidAbsence) - worked),
+                    )
                   ).toFixed(2),
                 );
                 const targetMet = meetsTimesheetDailyTarget({

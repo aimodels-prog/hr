@@ -7,6 +7,7 @@ import {
   grantSickLeaveBackdatePermission,
   createLeaveRequestInDatabase,
   exportLeaveRequestsCsvInDatabase,
+  listApprovedAttendanceLeaveOnDate,
   listLeaveSnapshotForActor,
   quoteAnnualFundingForOwnRequest,
   readLeaveAttachmentInDatabase,
@@ -48,6 +49,13 @@ export const getLeaveSnapshotFn = createServerFn({ method: "GET" })
   .handler(async ({ data }) => {
     const verified = await verify(data.actor);
     return listLeaveSnapshotForActor(verified.organisationId, verified.actor);
+  });
+
+export const getApprovedAttendanceLeaveOnDateFn = createServerFn({ method: "GET" })
+  .validator((input) => z.object({ actor: Actor, date: z.string().date() }).strict().parse(input))
+  .handler(async ({ data }) => {
+    const verified = await verify(data.actor);
+    return listApprovedAttendanceLeaveOnDate(verified.organisationId, data.date, verified.actor);
   });
 
 export const quoteAnnualLeaveFn = createServerFn({ method: "GET" })

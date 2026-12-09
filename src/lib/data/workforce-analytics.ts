@@ -1,5 +1,10 @@
 import { isAttendanceTracked, type AttendanceTrackingPolicy } from "./attendance-tracking.ts";
-import { approvedLeaveCoversDate } from "./approved-leave.ts";
+import {
+  approvedLeaveCoversDate,
+  approvedLeaveFraction,
+  approvedPaidLeaveFraction,
+} from "./approved-leave.ts";
+import { STANDARD_WORKDAY_HOURS } from "./working-hours.ts";
 export interface AnalyticsEmployee {
   id: string;
   startDate: string;
@@ -233,6 +238,7 @@ export function calculateAttendanceAnalytics(input: {
     endDate: string;
     isHalfDay: boolean;
     policySnapshot?: {
+      type?: string;
       isPaid?: boolean;
       specialRequest?: { unpaidByDate?: Array<{ date: string; days: number }> };
     } | null;
@@ -261,15 +267,22 @@ export function calculateAttendanceAnalytics(input: {
   const pendingVisits = new Set(
     input.pendingVisits.map((visit) => `${visit.employeeId}:${visit.date}`),
   );
-  const leaveByEmployee = new Map<string, typeof input.leave>();
-  for (const leave of input.leave)
-    leaveByEmployee.set(leave.employeeId, [
-      ...(leaveByEmployee.get(leave.employeeId) ?? []),
-      leave,
-    ]);
-  const holidays = new Set(
-    input.holidays.map((holiday) => `${holiday.locationId ?? "all"}:${holiday.date}`),
-  );
+  function groupByEmployee<T extends { employeeId: string }>(items: readonly T[]) {
+    const groups = new Map<string, T[]>();
+    for (const item of items) {
+      const group = groups.get(item.employeeId);
+      if (group) group.push(item);
+      else groups.set(item.employeeId, [item]);
+    }
+    return groups;
+  }
+  const leaveByEmployee = groupByEmployee(input.leave);
+  const remoteByEmployee = groupByEmployee(input.remoteWork ?? []);
+  const holidays = new Map<string, (typeof input.holidays)[number]>();
+  for (const holiday of input.holidays) {
+    const key = `${holiday.locationId ?? "all"}:${holiday.date}`;
+    if (!holidays.has(key)) holidays.set(key, holiday);
+  }
   return input.dates.map((date) => {
     const day: AnalyticsDay = {
       date,
@@ -287,58 +300,21 @@ export function calculateAttendanceAnalytics(input: {
       if (!employedOn(employee, date)) continue;
       const tracked =
         input.tracking === undefined || isAttendanceTracked(input.tracking, employee.id, date);
-      const remoteWork = input.remoteWork?.some(
-        (request) => request.employeeId === employee.id && approvedLeaveCoversDate(request, date),
-      );
-      const scheduled =
-        tracked &&
-        !remoteWork &&
-        workingDay &&
-        !holidays.has(`all:${date}`) &&
-        !holidays.has(`${employee.locationId}:${date}`);
-      const leaveFraction = Math.min(
-        1,
-        (leaveByEmployee.get(employee.id) ?? [])
-          .filter((leave) => approvedLeaveCoversDate(leave, date))
-          .reduce((sum, leave) => sum + (leave.isHalfDay ? 0.5 : 1), 0),
-      );
-      const paidLeaveFraction = Math.min(
-        1,
-        (leaveByEmployee.get(employee.id) ?? [])
-          .filter((leave) => approvedLeaveCoversDate(leave, date))
-          .reduce((sum, leave) => {
-            const fraction = leave.isHalfDay ? 0.5 : 1;
-            const unpaidByDate = leave.policySnapshot?.specialRequest?.unpaidByDate?.find(
-              (entry) => entry.date === date,
-            )?.days;
-            const unpaid = leave.policySnapshot?.specialRequest
-              ? Math.min(fraction, Math.max(0, unpaidByDate ?? 0))
-              : leave.policySnapshot?.isPaid === false
-                ? fraction
-                : 0;
-            return sum + fraction - unpaid;
-          }, 0),
-      );
+      const leaves = leaveByEmployee.get(employee.id) ?? [];
+      const leaveFraction = approvedLeaveFraction(leaves, date);
+      const paidLeaveFraction = approvedPaidLeaveFraction(leaves, date);
       const remoteFraction = Math.min(
         1,
-        (input.remoteWork ?? [])
-          .filter(
-            (request) =>
-              request.employeeId === employee.id && approvedLeaveCoversDate(request, date),
-          )
+        (remoteByEmployee.get(employee.id) ?? [])
+          .filter((request) => approvedLeaveCoversDate(request, date))
           .reduce((sum, request) => sum + (request.isHalfDay ? 0.5 : 1), 0),
       );
-      const scheduledWorkday =
-        tracked &&
-        workingDay &&
-        !holidays.has(`all:${date}`) &&
-        !holidays.has(`${employee.locationId}:${date}`);
       const holiday =
         workingDay && tracked
-          ? (input.holidays.find(
-              (item) => item.date === date && item.locationId === employee.locationId,
-            ) ?? input.holidays.find((item) => item.date === date && item.locationId === null))
+          ? (holidays.get(`${employee.locationId}:${date}`) ?? holidays.get(`all:${date}`))
           : undefined;
+      const scheduledWorkday = tracked && workingDay && !holiday;
+      const scheduled = scheduledWorkday && remoteFraction === 0;
       if (holiday) {
         const hours =
           holiday.creditedHours == null ? input.dailyHours : Number(holiday.creditedHours);
@@ -349,9 +325,13 @@ export function calculateAttendanceAnalytics(input: {
         // Approved paid leave and remote work satisfy the day's attendance target.
         // Unpaid leave is authorised but excluded from both sides of the comparison.
         const unpaidFraction = Math.max(0, leaveFraction - paidLeaveFraction);
-        day.attendanceTarget += input.dailyHours * (1 - unpaidFraction);
-        day.attendanceCredit +=
-          input.dailyHours * Math.min(1 - unpaidFraction, paidLeaveFraction + remoteFraction);
+        day.attendanceTarget +=
+          input.dailyHours * (1 - unpaidFraction - paidLeaveFraction) +
+          STANDARD_WORKDAY_HOURS * paidLeaveFraction;
+        if (!input.today || date <= input.today)
+          day.attendanceCredit +=
+            STANDARD_WORKDAY_HOURS * paidLeaveFraction +
+            input.dailyHours * Math.min(1 - leaveFraction, remoteFraction);
       }
       const expected = scheduled ? input.dailyHours * (1 - leaveFraction) : 0;
       day.expected += expected;

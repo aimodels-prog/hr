@@ -1,14 +1,27 @@
 import "@tanstack/react-start/server-only";
-import { and, arrayOverlaps, eq, gte, inArray, isNull, lte } from "drizzle-orm";
+import {
+  and,
+  arrayOverlaps,
+  eq,
+  gte,
+  inArray,
+  isNull,
+  lte,
+  or,
+  type SQLWrapper,
+} from "drizzle-orm";
 import {
   approvedLeaveCoversDate,
   approvedLeaveFraction,
   EFFECTIVE_LEAVE_STATUSES,
-  isRemoteWorkMarker,
+  isScheduledCreditDay,
+  isApprovedRemoteWork,
   type ApprovedLeaveDates,
 } from "../../data/approved-leave.ts";
 import { siteVisitLocalNow } from "../../data/site-visit.ts";
 import {
+  approvedProgrammeDurationMs,
+  creditedAttendanceDay,
   hasVerifiedOfficeAttendance,
   leaderboardCoverage,
   leaderboardWindow,
@@ -26,6 +39,7 @@ import {
   shiftRecognitionDate,
   RECOGNITION_MS_PER_MINUTE,
   type LeaderboardPeriod,
+  type CreditedAttendance,
   type RecognitionDay,
   type RecognitionInterval,
 } from "../../data/weekly-recognition.ts";
@@ -35,12 +49,7 @@ import { leavePolicies, leaveRequests } from "../schema/leave.ts";
 import { locations, publicHolidays } from "../schema/master-data.ts";
 import { appSettings } from "../schema/organisation.ts";
 import { auditEvents } from "../schema/system.ts";
-import {
-  attendanceRecords,
-  officeExceptions,
-  siteVisitRequests,
-  timesheetSettings,
-} from "../schema/time.ts";
+import { attendanceRecords, officeExceptions, siteVisitRequests } from "../schema/time.ts";
 import { timeAway } from "../schema/time-away.ts";
 import { travelRequests } from "../schema/travel-payroll.ts";
 import { employedOn } from "../../data/workforce-analytics.ts";
@@ -89,21 +98,15 @@ export async function getWeeklyRecognition(
   at = new Date(),
 ) {
   const db = getDatabaseClient();
-  const [[settings], [timesheet], people, offices] = await Promise.all([
+  const [[settings], people, offices] = await Promise.all([
     db
       .select({
         timezone: appSettings.timezone,
         additional: appSettings.additionalSettings,
         workingDays: appSettings.workingDays,
-        dailyHours: appSettings.standardDailyHours,
       })
       .from(appSettings)
       .where(eq(appSettings.organisationId, organisationId))
-      .limit(1),
-    db
-      .select({ weekStartDay: timesheetSettings.weeklyPeriodStartDay })
-      .from(timesheetSettings)
-      .where(eq(timesheetSettings.organisationId, organisationId))
       .limit(1),
     db
       .select({
@@ -139,28 +142,38 @@ export async function getWeeklyRecognition(
   const hiddenIds = new Set(visibility.hiddenEmployeeIds);
   const { timezone } = settings;
   const today = siteVisitLocalNow(timezone, at).date;
-  const weekStartDay = timesheet?.weekStartDay ?? 1;
   // Team rankings are live; personal awards belong to the last completed week.
   const startsOn = readLeaderboardStartDate(settings.additional);
-  const personalWindow = recognitionWindows(today, weekStartDay).last;
-  const coverage =
+  const personalWindow = recognitionWindows(today).last;
+  const requestedWindow =
     viewer.scope === "self"
-      ? { window: personalWindow, evidence: personalWindow }
-      : leaderboardCoverage(leaderboardWindow(today, viewer.period, viewer.month), today, startsOn);
+      ? personalWindow
+      : leaderboardWindow(today, viewer.period, viewer.month);
+  const coverage = leaderboardCoverage(requestedWindow, today, startsOn);
   const { window, evidence } = coverage;
   const evidenceStart = evidence?.start ?? window.start;
-  const evidenceEnd = evidence?.end ?? window.end;
   const through = window.end < today ? window.end : today;
+  const evidenceEnd = evidence?.end ?? through;
+  // The competitive cutoff does not erase anyone's own approved credits earlier in the year.
+  const hasEarlierOwnHistory = viewer.scope === "team" && requestedWindow.start < evidenceStart;
+  const personalCreditStart = hasEarlierOwnHistory ? requestedWindow.start : evidenceStart;
+  const fromRankOrOwnCreditPeriod = (dateColumn: SQLWrapper, employeeColumn: SQLWrapper) =>
+    hasEarlierOwnHistory
+      ? or(
+          gte(dateColumn, evidenceStart),
+          and(eq(employeeColumn, viewer.id), gte(dateColumn, personalCreditStart)),
+        )
+      : gte(dateColumn, evidenceStart);
   const staff = people.filter(
     (person) =>
-      evidence !== null &&
-      !hiddenIds.has(person.id) &&
+      (evidence !== null || (viewer.scope === "team" && person.id === viewer.id)) &&
+      (!hiddenIds.has(person.id) || (viewer.scope === "team" && person.id === viewer.id)) &&
       (viewer.scope === "self" ||
         (["Active", "Probation", "Notice", "Onboarding"].includes(person.status) &&
           employedOn({ ...person, department: "" }, through))),
   );
   const ids = staff.map((person) => person.id);
-  const [attendance, visits, personal, leave, remoteExceptions, travel, holidays] = ids.length
+  const [attendance, visits, personal, leave, approvedExceptions, travel, holidays] = ids.length
     ? await Promise.all([
         db
           .select({
@@ -179,7 +192,7 @@ export async function getWeeklyRecognition(
               eq(attendanceRecords.organisationId, organisationId),
               inArray(attendanceRecords.employeeId, ids),
               isNull(attendanceRecords.archivedAt),
-              gte(attendanceRecords.date, evidenceStart),
+              fromRankOrOwnCreditPeriod(attendanceRecords.date, attendanceRecords.employeeId),
               lte(attendanceRecords.date, evidenceEnd),
             ),
           ),
@@ -199,7 +212,7 @@ export async function getWeeklyRecognition(
               inArray(siteVisitRequests.employeeId, ids),
               inArray(siteVisitRequests.status, ["Approved", "Completed", "Pending HR"]),
               isNull(siteVisitRequests.archivedAt),
-              gte(siteVisitRequests.date, evidenceStart),
+              fromRankOrOwnCreditPeriod(siteVisitRequests.date, siteVisitRequests.employeeId),
               lte(siteVisitRequests.date, evidenceEnd),
             ),
           ),
@@ -210,6 +223,8 @@ export async function getWeeklyRecognition(
             date: timeAway.date,
             startTime: timeAway.startTime,
             endTime: timeAway.endTime,
+            treatment: timeAway.treatment,
+            status: timeAway.status,
           })
           .from(timeAway)
           .where(
@@ -218,7 +233,7 @@ export async function getWeeklyRecognition(
               inArray(timeAway.employeeId, ids),
               inArray(timeAway.status, ["Approved", "Pending HR"]),
               isNull(timeAway.archivedAt),
-              gte(timeAway.date, evidenceStart),
+              fromRankOrOwnCreditPeriod(timeAway.date, timeAway.employeeId),
               lte(timeAway.date, evidenceEnd),
             ),
           ),
@@ -245,7 +260,7 @@ export async function getWeeklyRecognition(
               inArray(leaveRequests.employeeId, ids),
               inArray(leaveRequests.status, EFFECTIVE_LEAVE_STATUSES),
               isNull(leaveRequests.archivedAt),
-              gte(leaveRequests.endDate, evidenceStart),
+              fromRankOrOwnCreditPeriod(leaveRequests.endDate, leaveRequests.employeeId),
               lte(leaveRequests.startDate, evidenceEnd),
             ),
           ),
@@ -254,15 +269,22 @@ export async function getWeeklyRecognition(
             employeeIds: officeExceptions.employeeIds,
             startDate: officeExceptions.startDate,
             endDate: officeExceptions.endDate,
+            kind: officeExceptions.kind,
+            dailyHours: officeExceptions.dailyHours,
           })
           .from(officeExceptions)
           .where(
             and(
               eq(officeExceptions.organisationId, organisationId),
               isNull(officeExceptions.archivedAt),
-              eq(officeExceptions.kind, "Approved remote work"),
+              inArray(officeExceptions.kind, [
+                "Approved remote work",
+                "Company programme",
+                "Training",
+              ]),
+              eq(officeExceptions.countAsWorked, true),
               arrayOverlaps(officeExceptions.employeeIds, ids),
-              gte(officeExceptions.endDate, evidenceStart),
+              gte(officeExceptions.endDate, personalCreditStart),
               lte(officeExceptions.startDate, evidenceEnd),
             ),
           ),
@@ -283,49 +305,50 @@ export async function getWeeklyRecognition(
                 "Pending Super Admin Closure",
                 "Closed",
               ]),
-              gte(travelRequests.endDate, evidenceStart),
+              gte(travelRequests.endDate, personalCreditStart),
               lte(travelRequests.startDate, evidenceEnd),
             ),
           ),
-        viewer.scope === "team"
-          ? db
-              .select({ date: publicHolidays.holidayDate, locationId: publicHolidays.locationId })
-              .from(publicHolidays)
-              .where(
-                and(
-                  eq(publicHolidays.organisationId, organisationId),
-                  eq(publicHolidays.isActive, true),
-                  isNull(publicHolidays.archivedAt),
-                  gte(publicHolidays.holidayDate, evidenceStart),
-                  lte(publicHolidays.holidayDate, evidenceEnd),
-                ),
-              )
-          : Promise.resolve([]),
-      ])
-    : ([[], [], [], [], [], [], []] as const);
-  const confirmedReturns =
-    viewer.scope === "team" && personal.length
-      ? await db
-          .selectDistinctOn([auditEvents.entityId], {
-            requestId: auditEvents.entityId,
-            occurredAt: auditEvents.occurredAt,
+        db
+          .select({
+            date: publicHolidays.holidayDate,
+            locationId: publicHolidays.locationId,
+            hours: publicHolidays.creditedHours,
           })
-          .from(auditEvents)
+          .from(publicHolidays)
           .where(
             and(
-              eq(auditEvents.organisationId, organisationId),
-              eq(auditEvents.module, "attendance"),
-              eq(auditEvents.entityType, "time-away"),
-              eq(auditEvents.action, "time-away-return"),
-              lte(auditEvents.occurredAt, at.toISOString()),
-              inArray(
-                auditEvents.entityId,
-                personal.map(({ id }) => id),
-              ),
+              eq(publicHolidays.organisationId, organisationId),
+              eq(publicHolidays.isActive, true),
+              isNull(publicHolidays.archivedAt),
+              gte(publicHolidays.holidayDate, personalCreditStart),
+              lte(publicHolidays.holidayDate, evidenceEnd),
             ),
-          )
-          .orderBy(auditEvents.entityId, auditEvents.occurredAt)
-      : [];
+          ),
+      ])
+    : ([[], [], [], [], [], [], []] as const);
+  const confirmedReturns = personal.length
+    ? await db
+        .selectDistinctOn([auditEvents.entityId], {
+          requestId: auditEvents.entityId,
+          occurredAt: auditEvents.occurredAt,
+        })
+        .from(auditEvents)
+        .where(
+          and(
+            eq(auditEvents.organisationId, organisationId),
+            eq(auditEvents.module, "attendance"),
+            eq(auditEvents.entityType, "time-away"),
+            eq(auditEvents.action, "time-away-return"),
+            lte(auditEvents.occurredAt, at.toISOString()),
+            inArray(
+              auditEvents.entityId,
+              personal.map(({ id }) => id),
+            ),
+          ),
+        )
+        .orderBy(auditEvents.entityId, auditEvents.occurredAt)
+    : [];
   const returnByRequest = new Map(confirmedReturns.map((row) => [row.requestId, row.occurredAt]));
   const attendanceByDay = groupByDay(attendance);
   const visitsByDay = groupByDay(visits);
@@ -348,20 +371,21 @@ export async function getWeeklyRecognition(
       ].map((id) => ({ ...dates, employeeId: id })),
     ),
   );
-  const remoteByPerson = groupByEmployee(
-    remoteExceptions.flatMap(({ employeeIds, ...dates }) =>
+  const exceptionsByPerson = groupByEmployee(
+    approvedExceptions.flatMap(({ employeeIds, ...dates }) =>
       employeeIds.map((employeeId) => ({ ...dates, employeeId })),
     ),
   );
   const officeIds = new Set(offices.map(({ id }) => id));
-  const holidaysByDate = new Map<string, Set<string | null>>();
-  for (const { date, locationId } of holidays) {
-    const appliesTo = holidaysByDate.get(date) ?? new Set<string | null>();
-    appliesTo.add(locationId);
+  const holidaysByDate = new Map<string, Map<string | null, number>>();
+  for (const { date, locationId, hours } of holidays) {
+    const appliesTo = holidaysByDate.get(date) ?? new Map<string | null, number>();
+    appliesTo.set(locationId, Number(hours ?? STANDARD_WORKDAY_HOURS));
     holidaysByDate.set(date, appliesTo);
   }
-  const dailyHours = Number(settings.dailyHours ?? STANDARD_WORKDAY_HOURS);
   const nowMs = at.getTime();
+  const hourMs = 60 * RECOGNITION_MS_PER_MINUTE;
+  const credited: CreditedAttendance = { workMs: 0, paidLeaveMs: 0, otherCreditMs: 0, totalMs: 0 };
   const results = staff.flatMap((person) => {
     const days: RecognitionDay[] = [];
     const visitZone = person.timezone || timezone;
@@ -370,97 +394,76 @@ export async function getWeeklyRecognition(
     >;
     const leaveFor = (date: string) =>
       personLeave.filter((row) => approvedLeaveCoversDate(row, date));
-    const outsideFor = (date: string) =>
-      (travelByPerson.get(person.id) ?? []).some((row) => approvedLeaveCoversDate(row, date)) ||
-      (remoteByPerson.get(person.id) ?? []).some((row) => approvedLeaveCoversDate(row, date)) ||
-      (attendanceByDay.get(`${person.id}:${date}`) ?? []).some(({ workMode }) =>
-        [
-          "remote",
-          "remote work",
-          "working remotely",
-          "work from home",
-          "outside office",
-          "travel",
-          "official travel",
-        ].includes(workMode?.trim().toLowerCase() ?? ""),
-      );
-    // Keep today's off-site exclusions without hiding people who took leave.
-    if (
-      viewer.scope === "team" &&
-      through === today &&
-      (outsideFor(today) || leaveFor(today).some(isRemoteWorkMarker))
-    )
-      return [];
+    const creditForViewer = viewer.scope === "team" && person.id === viewer.id;
     const dates = new Set([
       ...(attendanceByPerson.get(person.id) ?? []).map(({ date }) => date),
       ...(visitsByPerson.get(person.id) ?? []).map(({ date }) => date),
     ]);
-    if (viewer.scope === "team") {
-      for (const leave of personLeave) {
-        if (isRemoteWorkMarker(leave)) continue;
-        for (
-          let date = leave.startDate > window.start ? leave.startDate : window.start;
-          date <= leave.endDate && date <= through;
-          date = shiftRecognitionDate(date, 1)
-        ) {
-          if (approvedLeaveCoversDate(leave, date)) dates.add(date);
-        }
+    const exceptions = exceptionsByPerson.get(person.id) ?? [];
+    if (!creditForViewer) {
+      for (const programme of exceptions) {
+        if (programme.kind === "Approved remote work") continue;
+        const start = programme.startDate > evidenceStart ? programme.startDate : evidenceStart;
+        const end = programme.endDate < evidenceEnd ? programme.endDate : evidenceEnd;
+        for (let date = start; date <= end; date = shiftRecognitionDate(date, 1)) dates.add(date);
       }
     }
+    // Only the viewer's own credited totals need days with no attendance evidence.
+    if (creditForViewer)
+      for (
+        let date = personalCreditStart;
+        date <= evidenceEnd;
+        date = shiftRecognitionDate(date, 1)
+      )
+        dates.add(date);
     for (const date of dates) {
       if (
-        date < evidenceStart ||
+        date < (creditForViewer ? personalCreditStart : evidenceStart) ||
         date > evidenceEnd ||
         !employedOn({ ...person, department: "" }, date)
       )
         continue;
       const absence = leaveFor(date);
-      if (recognitionHasMaternityLeave(absence, date)) continue;
-      const awayFromOffice = outsideFor(date) || absence.some(isRemoteWorkMarker);
-      if (awayFromOffice && (viewer.scope === "self" || viewer.period === "week")) continue;
-      const holidaysForDay = holidaysByDate.get(date);
-      const paidLeaveDurationMs =
-        viewer.scope === "team" && absence.length
-          ? recognitionPaidLeaveMs({
-              date,
-              through,
-              workingDays: settings.workingDays,
-              dailyHours,
-              holiday:
-                holidaysForDay?.has(null) === true ||
-                holidaysForDay?.has(person.locationId) === true,
-              leave: absence,
-            })
-          : 0;
-      if (awayFromOffice || approvedLeaveFraction(absence, date) >= 1) {
-        // Approved annual leave can be credited separately from excluded work or stray punches.
-        if (paidLeaveDurationMs > 0)
-          days.push({ date, durationMs: 0, officeDurationMs: 0, paidLeaveDurationMs });
-        continue;
-      }
+      const leaveFraction = approvedLeaveFraction(absence, date);
+      const fullAbsence = leaveFraction >= 1 || recognitionHasMaternityLeave(absence, date);
+      const dayExceptions = exceptions.filter((row) => approvedLeaveCoversDate(row, date));
+      const approvedDuty =
+        (travelByPerson.get(person.id) ?? []).some((row) => approvedLeaveCoversDate(row, date)) ||
+        dayExceptions.some((row) => row.kind === "Approved remote work");
+      const remoteFraction = Math.max(
+        0,
+        ...absence
+          .filter((row) => isApprovedRemoteWork(row, date))
+          .map((row) => (row.isHalfDay ? 0.5 : 1)),
+      );
+      const fullOffsite = approvedDuty || remoteFraction >= 1;
+      if (!creditForViewer && (fullAbsence || fullOffsite)) continue;
       const key = `${person.id}:${date}`;
       const visitRows = visitsByDay.get(key) ?? [];
       const hasPendingVisit = visitRows.some(({ status }) => status === "Pending HR");
-      const office: RecognitionInterval[] = (attendanceByDay.get(key) ?? []).flatMap(
-        ({ start, end, status, source, workMode, locationId }) => {
-          const knownOffice = Boolean(locationId && officeIds.has(locationId));
-          const officeEvidence =
-            workMode === "Office" ||
-            (knownOffice && (!workMode || workMode === "Approved Site Visit"));
-          if (
-            !start ||
-            !officeEvidence ||
-            source === "Site Visit Auto" ||
-            !["Present", "Late", "Corrected"].includes(status)
-          )
-            return [];
-          const liveToday = viewer.scope === "team" && date === today && !hasPendingVisit;
-          const interval = recognitionOfficeInterval(start, end, nowMs, liveToday);
-          return interval ? [interval] : [];
-        },
-      );
+      const office: RecognitionInterval[] =
+        fullAbsence || fullOffsite
+          ? []
+          : (attendanceByDay.get(key) ?? []).flatMap(
+              ({ start, end, status, source, workMode, locationId }) => {
+                const knownOffice = Boolean(locationId && officeIds.has(locationId));
+                const officeEvidence =
+                  workMode === "Office" ||
+                  (knownOffice && (!workMode || workMode === "Approved Site Visit"));
+                if (
+                  !start ||
+                  !officeEvidence ||
+                  source === "Site Visit Auto" ||
+                  !["Present", "Late", "Corrected"].includes(status)
+                )
+                  return [];
+                const liveToday = viewer.scope === "team" && date === today && !hasPendingVisit;
+                const interval = recognitionOfficeInterval(start, end, nowMs, liveToday);
+                return interval ? [interval] : [];
+              },
+            );
       const work = [...office];
-      for (const visit of visitRows) {
+      for (const visit of fullAbsence ? [] : visitRows) {
         if (visit.status === "Pending HR") continue;
         const start = localTimestamp(date, visit.startTime, visitZone);
         const end = localTimestamp(date, visit.endTime, visitZone);
@@ -469,7 +472,8 @@ export async function getWeeklyRecognition(
           .filter((timestamp) => Number.isFinite(timestamp) && timestamp > start);
         work.push([start, Math.min(end, ...knownEndings)]);
       }
-      const personalIntervals = (personalByDay.get(key) ?? []).flatMap((item) => {
+      const personalRows = personalByDay.get(key) ?? [];
+      const personalWithEvidence = personalRows.flatMap((item) => {
         const returnedAt = returnByRequest.get(item.id);
         const returnedOnRequestDay =
           returnedAt && siteVisitLocalNow(timezone, new Date(returnedAt)).date === date;
@@ -479,14 +483,73 @@ export async function getWeeklyRecognition(
           returnedOnRequestDay ? Date.parse(returnedAt) : undefined,
           nowMs,
         );
-        return interval ? [interval] : [];
+        return interval ? [{ item, interval }] : [];
       });
-      days.push({
-        date,
-        durationMs: recognitionDayMs(work, personalIntervals, nowMs),
-        officeDurationMs: recognitionDayMs(office, personalIntervals, nowMs),
-        ...(paidLeaveDurationMs > 0 ? { paidLeaveDurationMs } : {}),
+      const personalIntervals = personalWithEvidence.map(({ interval }) => interval);
+      const personalMs = recognitionDayMs(
+        personalIntervals.map(([start, end]) => [start, Math.min(end, nowMs)]),
+        [],
+        nowMs,
+      );
+      const holidaysForDay = holidaysByDate.get(date);
+      const holidayHours = holidaysForDay?.get(person.locationId) ?? holidaysForDay?.get(null);
+      const workday = isScheduledCreditDay(date, through, settings.workingDays);
+      const programmeMs = approvedProgrammeDurationMs({
+        eligible: workday && holidayHours === undefined && !fullAbsence,
+        approvedHours: dayExceptions
+          .filter((row) => row.kind !== "Approved remote work")
+          .map((row) => Number(row.dailyHours)),
+        leaveFraction,
+        personalMs,
       });
+      const verifiedWorkMs = Math.max(
+        programmeMs,
+        recognitionDayMs(work, personalIntervals, nowMs),
+      );
+      if (evidence && date >= evidenceStart && !fullAbsence && !fullOffsite)
+        days.push({
+          date,
+          durationMs: verifiedWorkMs,
+          officeDurationMs: recognitionDayMs(office, personalIntervals, nowMs),
+        });
+      if (creditForViewer) {
+        const paidPersonalMs = fullAbsence
+          ? 0
+          : recognitionDayMs(
+              personalWithEvidence
+                .filter(({ item }) => item.status === "Approved" && item.treatment === "Paid time")
+                .map(({ interval: [start, end] }) => [start, Math.min(end, nowMs)]),
+              [],
+              nowMs,
+            );
+        const approvedOffsiteWorkMs =
+          workday && holidayHours === undefined && !fullAbsence
+            ? Math.max(
+                0,
+                STANDARD_WORKDAY_HOURS *
+                  hourMs *
+                  Math.min(1 - leaveFraction, approvedDuty ? 1 : remoteFraction) -
+                  personalMs,
+              )
+            : 0;
+        const day = creditedAttendanceDay({
+          verifiedWorkMs,
+          approvedOffsiteWorkMs,
+          paidLeaveMs: recognitionPaidLeaveMs({
+            date,
+            through,
+            workingDays: settings.workingDays,
+            holiday: holidayHours !== undefined,
+            leave: absence,
+          }),
+          paidPersonalMs,
+          holidayMs: workday ? (holidayHours ?? 0) * hourMs : 0,
+        });
+        credited.workMs += day.workMs;
+        credited.paidLeaveMs += day.paidLeaveMs;
+        credited.otherCreditMs += day.otherCreditMs;
+        credited.totalMs += day.totalMs;
+      }
     }
     return [
       {
@@ -518,6 +581,13 @@ export async function getWeeklyRecognition(
     period: viewer.period,
     currentMonth: today.slice(0, 7),
     earliestMonth: startsOn?.slice(0, 7),
-    leaderboard: rankAttendanceLeaderboard(window, results, viewer),
+    through,
+    creditedWindow: requestedWindow,
+    credited,
+    leaderboard: rankAttendanceLeaderboard(
+      window,
+      results.filter((person) => !hiddenIds.has(person.id)),
+      viewer,
+    ),
   };
 }

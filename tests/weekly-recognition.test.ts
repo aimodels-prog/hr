@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  approvedProgrammeDurationMs,
+  creditedAttendanceDay,
   formatRecognitionDuration,
   formatRecognitionHours,
   leaderboardCoverage,
@@ -38,14 +40,10 @@ test("recognition starts above 40 hours, with a trophy from 45 hours", () => {
   assert.equal(formatRecognitionHours(44 * 60 + 2), "44h 02m");
 });
 
-test("the office leaderboard week is Sunday to Thursday, independent of the award week", () => {
-  assert.deepEqual(recognitionWindows("2027-01-03", 0), {
-    last: { start: "2026-12-27", end: "2027-01-02" },
-    current: { start: "2027-01-03", end: "2027-01-09" },
-  });
-  assert.deepEqual(recognitionWindows("2027-01-03", 1).last, {
-    start: "2026-12-21",
-    end: "2026-12-27",
+test("the office leaderboard and personal awards both use Sunday to Thursday", () => {
+  assert.deepEqual(recognitionWindows("2027-01-03"), {
+    last: { start: "2026-12-27", end: "2026-12-31" },
+    current: { start: "2027-01-03", end: "2027-01-07" },
   });
   assert.deepEqual(leaderboardWindow("2026-12-03", "week"), {
     start: "2026-11-29",
@@ -109,7 +107,7 @@ test("VIA's November coverage excludes earlier rankings and only reads worked da
 
 test("the weekly ranking omits the previous week and Friday or Saturday hours", () => {
   const today = "2026-12-03";
-  const weeks = recognitionWindows(today, 0);
+  const weeks = recognitionWindows(today);
   const person = {
     id: "staff",
     name: "Amina Khalid",
@@ -128,7 +126,7 @@ test("the weekly ranking omits the previous week and Friday or Saturday hours", 
   assert.equal(result.own?.minutes, 512);
 });
 
-test("annual leave counts only for approved scheduled days, without holiday or double credit", () => {
+test("paid leave counts only for approved elapsed workdays, without holiday or double credit", () => {
   const leave = {
     startDate: "2026-11-29",
     endDate: "2026-12-05",
@@ -140,7 +138,6 @@ test("annual leave counts only for approved scheduled days, without holiday or d
     date: "2026-12-01",
     through: "2026-12-03",
     workingDays: [0, 1, 2, 3, 4],
-    dailyHours: 9,
     holiday: false,
   };
   assert.equal(recognitionPaidLeaveMs({ ...settings, leave: [leave] }), ms(540));
@@ -151,7 +148,7 @@ test("annual leave counts only for approved scheduled days, without holiday or d
         ...settings,
         leave: [{ ...leave, policySnapshot: { type, isPaid: true } }],
       }),
-      0,
+      ["Unpaid", "Remote"].includes(type) ? 0 : ms(540),
       type,
     );
   }
@@ -226,10 +223,45 @@ test("annual leave counts only for approved scheduled days, without holiday or d
   );
 });
 
-test("annual leave alone ranks in longer periods, but not in the weekly ranking", () => {
+test("a full month of paid special leave accrues only elapsed workdays in credited hours", () => {
+  const dates = Array.from(
+    { length: 31 },
+    (_, index) => `2026-12-${String(index + 1).padStart(2, "0")}`,
+  );
+  const through = "2026-12-09";
+  const special = {
+    startDate: "2026-11-10",
+    endDate: "2026-12-31",
+    isHalfDay: false,
+    status: "Approved",
+    policyType: "Annual",
+    policySnapshot: { name: "Special Leave", type: "Annual", isPaid: true },
+  };
+  const annual = {
+    ...special,
+    policySnapshot: { ...special.policySnapshot, name: "Annual Leave" },
+  };
+  const credited = (leave: typeof special) =>
+    dates.reduce(
+      (sum, date) =>
+        sum +
+        recognitionPaidLeaveMs({
+          date,
+          through,
+          workingDays: [0, 1, 2, 3, 4],
+          holiday: false,
+          leave: [leave],
+        }),
+      0,
+    );
+  assert.equal(credited(special), ms(63 * 60));
+  assert.equal(credited(annual), ms(63 * 60));
+});
+
+test("leave-only days never rank, and partial days rank only actual working time", () => {
   const date = "2026-12-02";
-  const paid = { ...day(date, 0), paidLeaveDurationMs: ms(540) };
-  const half = { ...day(date, ms(270)), paidLeaveDurationMs: ms(270) };
+  const paid = day(date, 0);
+  const half = day(date, ms(270));
   const people = [
     { id: "leave", name: "A Leave", days: [paid] },
     { id: "half", name: "B Half", days: [half] },
@@ -244,49 +276,27 @@ test("annual leave alone ranks in longer periods, but not in the weekly ranking"
     });
     assert.deepEqual(
       result.entries.map(({ rank, minutes }) => [rank, minutes]),
-      period === "week"
-        ? [
-            [1, 540],
-            [2, 539],
-          ]
-        : [
-            [1, 540],
-            [1, 540],
-            [3, 539],
-          ],
+      [
+        [1, 539],
+        [2, 270],
+      ],
     );
-    if (period === "week") {
-      assert.equal(result.own, null);
-      assert.equal(result.ownUnranked?.paidLeaveDurationMs, ms(540));
-      assert.equal(result.ownUnranked?.durationMs, ms(540));
-      assert.equal("rank" in result.ownUnranked!, false);
-    } else {
-      assert.equal(result.own?.paidLeaveDurationMs, ms(540));
-      assert.equal(result.ownUnranked, null);
-    }
-    assert.equal(
-      result.entries.find(({ name }) => name === "B H.")?.paidLeaveDurationMs,
-      undefined,
-    );
+    assert.equal(result.own, null);
     const worked = rankAttendanceLeaderboard(leaderboardWindow(date, period), people, {
       id: "half",
       hr: false,
       period,
     });
-    assert.equal(worked.own?.rank, 1);
-    assert.equal(worked.own?.paidLeaveDurationMs, ms(270));
-    assert.equal(worked.unranked[0]?.name, period === "week" ? "A L." : undefined);
-    assert.equal(worked.unranked[0]?.paidLeaveDurationMs, undefined);
+    assert.equal(worked.own?.rank, 2);
   }
 });
 
-test("approved maternity days contribute no ranking credit, even for a half-day or overlapping leave", () => {
+test("paid maternity earns personal credit without counting overlapping leave twice", () => {
   const date = "2026-12-02";
   const daily = {
     date,
     through: date,
     workingDays: [0, 1, 2, 3, 4],
-    dailyHours: 9,
     holiday: false,
   };
   const maternity = {
@@ -307,18 +317,19 @@ test("approved maternity days contribute no ranking credit, even for a half-day 
     ),
     true,
   );
-  assert.equal(recognitionPaidLeaveMs({ ...daily, leave: [annual, maternity] }), 0);
+  assert.equal(recognitionPaidLeaveMs({ ...daily, leave: [maternity] }), ms(270));
+  assert.equal(recognitionPaidLeaveMs({ ...daily, leave: [annual, maternity] }), ms(540));
   assert.equal(recognitionPaidLeaveMs({ ...daily, leave: [annual] }), ms(540));
 });
 
-test("monthly and yearly rankings count full weeks of annual leave, but still exclude dates before November", () => {
+test("monthly and yearly rankings ignore leave and exclude dates before November", () => {
   const today = "2026-12-08";
   const leave = (date: string) => ({ ...day(date, 0), paidLeaveDurationMs: ms(540) });
   const person = {
     id: "staff",
     name: "Mixed attendance",
     days: [
-      leave("2026-10-29"),
+      day("2026-10-29", ms(480)),
       day("2026-11-01", ms(480)),
       leave("2026-11-03"),
       day("2026-11-09", ms(120), 0),
@@ -332,8 +343,7 @@ test("monthly and yearly rankings count full weeks of annual leave, but still ex
     const requested = leaderboardWindow(today, period, period === "month" ? "2026-11" : undefined);
     const { window } = leaderboardCoverage(requested, today, "2026-11-01");
     const result = rankAttendanceLeaderboard(window, [person], { id: person.id, hr: true, period });
-    assert.equal(result.own?.minutes, 480 + 120 + 60 + 540 + 3 * 540);
-    assert.equal(result.own?.paidLeaveDurationMs, ms(3 * 540));
+    assert.equal(result.own?.minutes, 480 + 120 + 60 + 540);
   }
   const fullLeaveWeek = rankAttendanceLeaderboard(
     leaderboardWindow("2026-11-25", "week"),
@@ -341,10 +351,9 @@ test("monthly and yearly rankings count full weeks of annual leave, but still ex
     { id: person.id, hr: true, period: "week" },
   );
   assert.equal(fullLeaveWeek.own, null);
-  assert.equal(fullLeaveWeek.ownUnranked?.minutes, 540);
 });
 
-test("monthly leave does not depend on, or include, work from an adjacent month", () => {
+test("monthly work rankings do not include work from an adjacent month or paid leave", () => {
   const person = {
     id: "staff",
     name: "Month boundary",
@@ -359,8 +368,7 @@ test("monthly leave does not depend on, or include, work from an adjacent month"
     hr: true,
     period: "month",
   });
-  assert.equal(result.own?.minutes, 510 + 540);
-  assert.equal(result.own?.paidLeaveDurationMs, ms(540));
+  assert.equal(result.own?.minutes, 510);
 });
 
 test("annual credit does not unlock visit-only work when there is no office attendance", () => {
@@ -379,12 +387,42 @@ test("annual credit does not unlock visit-only work when there is no office atte
       hr: true,
       period,
     });
-    assert.equal(result.own?.minutes ?? 0, period === "week" ? 0 : 540);
+    assert.equal(result.own, null);
   }
 });
 
+test("credit does not double count approved remote work, leave or paid personal time", () => {
+  assert.deepEqual(
+    creditedAttendanceDay({
+      verifiedWorkMs: ms(300),
+      approvedOffsiteWorkMs: ms(240),
+      paidLeaveMs: ms(270),
+      paidPersonalMs: ms(60),
+      holidayMs: 0,
+    }),
+    { workMs: ms(300), paidLeaveMs: ms(240), otherCreditMs: 0, totalMs: ms(540) },
+  );
+  assert.deepEqual(
+    creditedAttendanceDay({
+      verifiedWorkMs: ms(600),
+      approvedOffsiteWorkMs: 0,
+      paidLeaveMs: ms(270),
+      paidPersonalMs: ms(60),
+      holidayMs: 0,
+    }),
+    { workMs: ms(600), paidLeaveMs: 0, otherCreditMs: 0, totalMs: ms(600) },
+  );
+});
+
+test("approved work programmes do not stack or count personal time", () => {
+  const input = { eligible: true, approvedHours: [4, 9], leaveFraction: 0.5, personalMs: ms(20) };
+  assert.equal(approvedProgrammeDurationMs(input), ms(250));
+  assert.equal(approvedProgrammeDurationMs({ ...input, eligible: false }), 0);
+  assert.equal(approvedProgrammeDurationMs({ ...input, leaveFraction: 1 }), 0);
+});
+
 test("staff see joint leaders, their own rank, and no peer profile identifiers", () => {
-  const window = recognitionWindows("2026-12-03", 0).last;
+  const window = recognitionWindows("2026-12-03").last;
   const person = (id: string, name: string, minutes: number, officeMinutes = 60) => ({
     id,
     name,

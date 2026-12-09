@@ -107,7 +107,7 @@ test(
       assert.equal(sheet.expectedHours, 0);
       assert.equal(
         sheet.entries.filter((entry) => entry.isLeave).reduce((sum, entry) => sum + entry.total, 0),
-        176,
+        198,
       );
       assert.equal(sheet.entries[0]!.notes, "Annual Leave");
       assert.equal(
@@ -129,7 +129,7 @@ test(
           "2026-10-01",
       )!;
       assert.equal(halfSheet.expectedHours, 172);
-      assert.equal(halfSheet.entries[0]!.total, 4);
+      assert.equal(halfSheet.entries[0]!.total, 4.5);
       await sql`UPDATE leave_requests SET status='Cancellation Pending' WHERE id=${halfLeave}`;
       assert.equal(
         (
@@ -339,9 +339,8 @@ test(
       assert.equal(fullLeaveBoard.scope, "team");
       if (fullLeaveBoard.scope === "team") {
         assert.equal(fullLeaveBoard.leaderboard.own, null);
-        assert.equal(fullLeaveBoard.leaderboard.ownUnranked?.minutes, 27 * 60);
-        assert.equal(fullLeaveBoard.leaderboard.entries[0]?.minutes, 9.5 * 60);
-        assert.equal(fullLeaveBoard.leaderboard.entries[0]?.paidLeaveDurationMs, undefined);
+        assert.equal(fullLeaveBoard.credited.paidLeaveMs, 27 * 60 * 60_000);
+        assert.equal(fullLeaveBoard.leaderboard.entries[0]?.minutes, 5 * 60);
       }
       const halfLeaveBoard = await getWeeklyRecognition(
         org,
@@ -351,7 +350,59 @@ test(
       assert.equal(halfLeaveBoard.scope, "team");
       if (halfLeaveBoard.scope === "team") {
         assert.equal(halfLeaveBoard.leaderboard.own?.rank, 1);
-        assert.equal(halfLeaveBoard.leaderboard.own?.paidLeaveDurationMs, 4.5 * 60 * 60_000);
+        assert.equal(halfLeaveBoard.credited.paidLeaveMs, 4.5 * 60 * 60_000);
+      }
+      await addLeave(employee, "2026-08-03", "2026-08-07");
+      await sql`UPDATE app_settings SET additional_settings=jsonb_set(additional_settings,'{attendanceLeaderboardStartsOn}',to_jsonb('2026-10-07'::text)) WHERE organisation_id=${org}`;
+      const yearly = await getWeeklyRecognition(
+        org,
+        { scope: "team", id: employee, hr: false, period: "year" },
+        at,
+      );
+      assert.equal(yearly.scope, "team");
+      if (yearly.scope === "team") {
+        assert.equal(yearly.leaderboard.start, "2026-10-07");
+        assert.equal(yearly.creditedWindow.start, "2026-01-01");
+        assert.equal(
+          yearly.credited.paidLeaveMs,
+          90 * 60 * 60_000,
+          "approved leave before the competitive cutoff still counts in private yearly credit",
+        );
+      }
+      await sql`UPDATE app_settings SET additional_settings=additional_settings-'attendanceLeaderboardStartsOn' WHERE organisation_id=${org}`;
+      const programme = async (
+        kind: "Training" | "Company programme",
+        date: string,
+        hours: number,
+      ) => {
+        await sql`INSERT INTO office_exceptions (organisation_id,title,kind,start_date,end_date,employee_ids,scope_label,daily_hours,count_as_worked,created_by,updated_by)
+          VALUES (${org},${kind},${kind},${date},${date},ARRAY[${half}::uuid],'Test',${hours},true,${hrUser},${hrUser})`;
+      };
+      await programme("Training", "2026-10-05", 4); // Overlaps five hours of verified work.
+      await programme("Company programme", "2026-10-07", 9);
+      await programme("Training", "2026-10-09", 9); // Friday is outside the office week.
+      const awayId = randomUUID();
+      await sql`INSERT INTO time_away (id,organisation_id,employee_id,date,start_time,end_time,category,status,treatment,reviewed_by,created_by,updated_by)
+        VALUES (${awayId},${org},${half},'2026-10-05','10:00','11:00','Personal matter','Approved','Paid time',${hrUser},${halfUser},${hrUser})`;
+      await sql`INSERT INTO audit_events (organisation_id,occurred_at,actor_display_name,action,module,entity_type,entity_id)
+        VALUES (${org},'2026-10-05T06:20:00Z','Synthetic verified return','time-away-return','attendance','time-away',${awayId})`;
+      const week = await getWeeklyRecognition(
+        org,
+        { scope: "team", id: half, hr: false, period: "week" },
+        at,
+      );
+      const award = await getWeeklyRecognition(
+        org,
+        { scope: "self", id: half },
+        new Date("2026-10-11T07:00:00Z"),
+      );
+      assert.equal(week.scope, "team");
+      assert.equal(award.scope, "self");
+      if (week.scope === "team" && award.scope === "self") {
+        assert.equal(week.leaderboard.own?.minutes, 5 * 60 + 9 * 60 - 20);
+        assert.equal(week.credited.workMs, (5 * 60 + 9 * 60 - 20) * 60_000);
+        assert.equal(award.last.end, "2026-10-08");
+        assert.equal(award.last.durationMs, week.leaderboard.own?.durationMs);
       }
     } finally {
       await sql`UPDATE organisations SET is_active=false WHERE id=${org}`;

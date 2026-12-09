@@ -1,8 +1,7 @@
 import "@tanstack/react-start/server-only";
 import { officeCredits } from "./office-exception.repository.server.ts";
 import { recordedAttendanceHours } from "../../data/recorded-hours.ts";
-import { getAttendanceTrackingPolicy } from "./attendance-tracking.repository.server.ts";
-import { isAttendanceTracked } from "../../data/attendance-tracking.ts";
+import { isAttendanceTracked, readAttendanceTracking } from "../../data/attendance-tracking.ts";
 import { and, eq, gte, inArray, isNull, lte, sql } from "drizzle-orm";
 import { getDatabaseClient } from "../client.ts";
 import { employees } from "../schema/employee.ts";
@@ -55,6 +54,7 @@ export async function getWorkforceAnalytics(
         workingDays: appSettings.workingDays,
         dailyHours: appSettings.standardDailyHours,
         yearStart: appSettings.leaveYearStart,
+        additionalSettings: appSettings.additionalSettings,
       })
       .from(appSettings)
       .where(eq(appSettings.organisationId, organisationId))
@@ -116,153 +116,178 @@ export async function getWorkforceAnalytics(
   const endDate = dates[dates.length - 1]!;
   const ids = people.map((employee) => employee.id);
   const dailyHours = Number(policyRows[0]?.dailyHours ?? settings.dailyHours);
-  const [records, leave, holidays, pendingVisits, recruitment, leaveQueue, visits] =
-    await Promise.all([
-      ids.length
-        ? db
-            .select({
-              employeeId: attendanceRecords.employeeId,
-              date: attendanceRecords.date,
-              clockInAt: attendanceRecords.clockInAt,
-              clockOutAt: attendanceRecords.clockOutAt,
-              calculatedHours: attendanceRecords.calculatedHours,
-              status: attendanceRecords.status,
-            })
-            .from(attendanceRecords)
-            .where(
-              and(
-                eq(attendanceRecords.organisationId, organisationId),
-                inArray(attendanceRecords.employeeId, ids),
-                gte(attendanceRecords.date, startDate),
-                lte(attendanceRecords.date, today),
-                isNull(attendanceRecords.archivedAt),
-              ),
-            )
-        : [],
-      ids.length
-        ? db
-            .select({
-              employeeId: leaveRequests.employeeId,
-              startDate: leaveRequests.startDate,
-              endDate: leaveRequests.endDate,
-              isHalfDay: leaveRequests.isHalfDay,
-              policySnapshot: leaveRequests.policySnapshot,
-            })
-            .from(leaveRequests)
-            .where(
-              and(
-                eq(leaveRequests.organisationId, organisationId),
-                inArray(leaveRequests.employeeId, ids),
-                inArray(leaveRequests.status, [
-                  "Approved",
-                  "Taken",
-                  "Cancellation Pending",
-                  "Amendment Pending Line Manager",
-                  "Amendment Pending HR",
-                ]),
-                lte(leaveRequests.startDate, today),
-                gte(leaveRequests.endDate, startDate),
-                isNull(leaveRequests.archivedAt),
-              ),
-            )
-        : [],
-      db
-        .select({
-          date: publicHolidays.holidayDate,
-          locationId: publicHolidays.locationId,
-          creditedHours: publicHolidays.creditedHours,
-        })
-        .from(publicHolidays)
-        .where(
-          and(
-            eq(publicHolidays.organisationId, organisationId),
-            eq(publicHolidays.isActive, true),
-            isNull(publicHolidays.archivedAt),
-            gte(publicHolidays.holidayDate, startDate),
-            lte(publicHolidays.holidayDate, endDate),
-          ),
+  const currentPeople = people.filter((person) => employedOn(person, today));
+  const tracking = readAttendanceTracking(settings.additionalSettings);
+  const [
+    records,
+    leave,
+    holidays,
+    pendingVisits,
+    recruitment,
+    leaveQueue,
+    visits,
+    credits,
+    priorities,
+  ] = await Promise.all([
+    ids.length
+      ? db
+          .select({
+            employeeId: attendanceRecords.employeeId,
+            date: attendanceRecords.date,
+            clockInAt: attendanceRecords.clockInAt,
+            clockOutAt: attendanceRecords.clockOutAt,
+            calculatedHours: attendanceRecords.calculatedHours,
+            status: attendanceRecords.status,
+          })
+          .from(attendanceRecords)
+          .where(
+            and(
+              eq(attendanceRecords.organisationId, organisationId),
+              inArray(attendanceRecords.employeeId, ids),
+              gte(attendanceRecords.date, startDate),
+              lte(attendanceRecords.date, today),
+              isNull(attendanceRecords.archivedAt),
+            ),
+          )
+      : [],
+    ids.length
+      ? db
+          .select({
+            employeeId: leaveRequests.employeeId,
+            startDate: leaveRequests.startDate,
+            endDate: leaveRequests.endDate,
+            isHalfDay: leaveRequests.isHalfDay,
+            policySnapshot: leaveRequests.policySnapshot,
+          })
+          .from(leaveRequests)
+          .where(
+            and(
+              eq(leaveRequests.organisationId, organisationId),
+              inArray(leaveRequests.employeeId, ids),
+              inArray(leaveRequests.status, [
+                "Approved",
+                "Taken",
+                "Cancellation Pending",
+                "Amendment Pending Line Manager",
+                "Amendment Pending HR",
+              ]),
+              lte(leaveRequests.startDate, today),
+              gte(leaveRequests.endDate, startDate),
+              isNull(leaveRequests.archivedAt),
+            ),
+          )
+      : [],
+    db
+      .select({
+        date: publicHolidays.holidayDate,
+        locationId: publicHolidays.locationId,
+        creditedHours: publicHolidays.creditedHours,
+      })
+      .from(publicHolidays)
+      .where(
+        and(
+          eq(publicHolidays.organisationId, organisationId),
+          eq(publicHolidays.isActive, true),
+          isNull(publicHolidays.archivedAt),
+          gte(publicHolidays.holidayDate, startDate),
+          lte(publicHolidays.holidayDate, endDate),
         ),
-      ids.length
-        ? db
-            .select({ employeeId: siteVisitRequests.employeeId, date: siteVisitRequests.date })
-            .from(siteVisitRequests)
-            .where(
-              and(
-                eq(siteVisitRequests.organisationId, organisationId),
-                inArray(siteVisitRequests.employeeId, ids),
-                eq(siteVisitRequests.status, "Pending HR"),
-                gte(siteVisitRequests.date, startDate),
-                lte(siteVisitRequests.date, today),
-                isNull(siteVisitRequests.archivedAt),
-              ),
-            )
-        : [],
-      scope === "hr" && !employeeId
-        ? db
-            .select({ name: candidateApplications.status, count: sql<number>`count(*)::int` })
-            .from(candidateApplications)
-            .innerJoin(
-              vacancies,
-              and(
-                eq(vacancies.id, candidateApplications.vacancyId),
-                eq(vacancies.organisationId, organisationId),
-                eq(vacancies.status, "Open"),
-                isNull(vacancies.archivedAt),
-              ),
-            )
-            .where(
-              and(
-                eq(candidateApplications.organisationId, organisationId),
-                isNull(candidateApplications.archivedAt),
-              ),
-            )
-            .groupBy(candidateApplications.status)
-        : [],
-      scope === "hr"
-        ? db
-            .select({ name: leaveRequests.status, count: sql<number>`count(*)::int` })
-            .from(leaveRequests)
-            .where(
-              and(
-                eq(leaveRequests.organisationId, organisationId),
-                isNull(leaveRequests.archivedAt),
-                ...(employeeId ? [eq(leaveRequests.employeeId, employeeId)] : []),
-                inArray(leaveRequests.status, [
-                  "Pending Line Manager",
-                  "Pending HR",
-                  "Cancellation Pending",
-                  "Amendment Pending Line Manager",
-                  "Amendment Pending HR",
-                ]),
-              ),
-            )
-            .groupBy(leaveRequests.status)
-        : [],
-      scope === "hr"
-        ? db
-            .select({ name: siteVisitRequests.status, count: sql<number>`count(*)::int` })
-            .from(siteVisitRequests)
-            .where(
-              and(
-                eq(siteVisitRequests.organisationId, organisationId),
-                isNull(siteVisitRequests.archivedAt),
-                ...(employeeId ? [eq(siteVisitRequests.employeeId, employeeId)] : []),
-                gte(siteVisitRequests.date, startDate),
-                lte(siteVisitRequests.date, endDate),
-              ),
-            )
-            .groupBy(siteVisitRequests.status)
-        : [],
-    ]);
-  const tracking = await getAttendanceTrackingPolicy(organisationId);
+      ),
+    ids.length
+      ? db
+          .select({ employeeId: siteVisitRequests.employeeId, date: siteVisitRequests.date })
+          .from(siteVisitRequests)
+          .where(
+            and(
+              eq(siteVisitRequests.organisationId, organisationId),
+              inArray(siteVisitRequests.employeeId, ids),
+              eq(siteVisitRequests.status, "Pending HR"),
+              gte(siteVisitRequests.date, startDate),
+              lte(siteVisitRequests.date, today),
+              isNull(siteVisitRequests.archivedAt),
+            ),
+          )
+      : [],
+    scope === "hr" && !employeeId
+      ? db
+          .select({ name: candidateApplications.status, count: sql<number>`count(*)::int` })
+          .from(candidateApplications)
+          .innerJoin(
+            vacancies,
+            and(
+              eq(vacancies.id, candidateApplications.vacancyId),
+              eq(vacancies.organisationId, organisationId),
+              eq(vacancies.status, "Open"),
+              isNull(vacancies.archivedAt),
+            ),
+          )
+          .where(
+            and(
+              eq(candidateApplications.organisationId, organisationId),
+              isNull(candidateApplications.archivedAt),
+            ),
+          )
+          .groupBy(candidateApplications.status)
+      : [],
+    scope === "hr"
+      ? db
+          .select({ name: leaveRequests.status, count: sql<number>`count(*)::int` })
+          .from(leaveRequests)
+          .where(
+            and(
+              eq(leaveRequests.organisationId, organisationId),
+              isNull(leaveRequests.archivedAt),
+              ...(employeeId ? [eq(leaveRequests.employeeId, employeeId)] : []),
+              inArray(leaveRequests.status, [
+                "Pending Line Manager",
+                "Pending HR",
+                "Cancellation Pending",
+                "Amendment Pending Line Manager",
+                "Amendment Pending HR",
+              ]),
+            ),
+          )
+          .groupBy(leaveRequests.status)
+      : [],
+    scope === "hr"
+      ? db
+          .select({ name: siteVisitRequests.status, count: sql<number>`count(*)::int` })
+          .from(siteVisitRequests)
+          .where(
+            and(
+              eq(siteVisitRequests.organisationId, organisationId),
+              isNull(siteVisitRequests.archivedAt),
+              ...(employeeId ? [eq(siteVisitRequests.employeeId, employeeId)] : []),
+              gte(siteVisitRequests.date, startDate),
+              lte(siteVisitRequests.date, endDate),
+            ),
+          )
+          .groupBy(siteVisitRequests.status)
+      : [],
+    officeCredits(organisationId, ids, startDate, today),
+    dashboardPriorities({
+      organisationId,
+      scope,
+      employeeId,
+      today,
+      yearStart: settings.yearStart,
+      workingDays: settings.workingDays,
+      people: scope === "hr" && !employeeId ? currentPeople : people,
+      additionalSettings: settings.additionalSettings,
+    }),
+  ]);
   const effectiveRecords: Array<(typeof records)[number] & { creditedHours?: number }> = [
     ...records,
   ];
-  for (const credit of await officeCredits(organisationId, ids, startDate, today)) {
-    const index = effectiveRecords.findIndex(
-      (r) => r.employeeId === credit.employeeId && r.date === credit.date,
-    );
-    const original = effectiveRecords[index];
+  const recordIndexes = new Map<string, number>();
+  effectiveRecords.forEach((record, index) => {
+    const key = `${record.employeeId}:${record.date}`;
+    if (!recordIndexes.has(key)) recordIndexes.set(key, index);
+  });
+  for (const credit of credits) {
+    const key = `${credit.employeeId}:${credit.date}`;
+    const index = recordIndexes.get(key);
+    const original = index === undefined ? undefined : effectiveRecords[index];
     const row = {
       ...original,
       employeeId: credit.employeeId,
@@ -273,8 +298,11 @@ export async function getWorkforceAnalytics(
       calculatedHours: String(credit.hours),
       creditedHours: credit.hours,
     };
-    if (index >= 0) effectiveRecords[index] = row;
-    else effectiveRecords.push(row);
+    if (index !== undefined) effectiveRecords[index] = row;
+    else {
+      recordIndexes.set(key, effectiveRecords.length);
+      effectiveRecords.push(row);
+    }
   }
   const attendanceInput: Parameters<typeof calculateAttendanceAnalytics>[0] = {
     today,
@@ -312,7 +340,7 @@ export async function getWorkforceAnalytics(
   const officeCounts = new Map<string, number>();
   const statusCounts = new Map<string, number>();
   if (scope === "hr" && !employeeId)
-    for (const employee of people.filter((person) => employedOn(person, today))) {
+    for (const employee of currentPeople) {
       departmentCounts.set(
         employee.department,
         (departmentCounts.get(employee.department) ?? 0) + 1,
@@ -333,7 +361,6 @@ export async function getWorkforceAnalytics(
     pendingVisits,
     tracking,
   });
-  const currentPeople = people.filter((person) => employedOn(person, today));
   const personSummary = (person: (typeof people)[number]) => ({
     id: person.id,
     name: person.preferredName || person.legalName,
@@ -362,18 +389,7 @@ export async function getWorkforceAnalytics(
           },
         }
       : {}),
-    priorities: await dashboardPriorities({
-      organisationId,
-      scope,
-      employeeId,
-      today,
-      yearStart: settings.yearStart,
-      workingDays: settings.workingDays,
-      people:
-        scope === "hr" && !employeeId
-          ? people.filter((person) => employedOn(person, today))
-          : people,
-    }),
+    priorities,
     scope,
     timezone,
     startDate,

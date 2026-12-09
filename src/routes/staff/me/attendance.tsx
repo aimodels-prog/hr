@@ -6,7 +6,9 @@ import { formatWorkedMinutes } from "@/lib/data/live-attendance";
 import { dailyAttendanceStatus } from "@/lib/data/attendance-list";
 import {
   approvedLeaveCoversDate,
+  approvedPaidLeaveFraction,
   isAbsenceLeave,
+  isScheduledCreditDay,
   isApprovedRemoteWork,
   isEffectiveLeave,
 } from "@/lib/data/approved-leave";
@@ -389,6 +391,7 @@ function MyAttendanceRoute() {
   const approvedLeave = new LeaveService()
     .getLeaveRequestsForEmployee(employeeId, actorContext)
     .filter((item) => isEffectiveLeave(item));
+  const workingDays = new SettingsService().getAppSettingsSync().workingDays;
   const monthlyRows = monthDays
     .filter(
       (day) =>
@@ -411,27 +414,14 @@ function MyAttendanceRoute() {
         (item) => isAbsenceLeave(item) && approvedLeaveCoversDate(item, date),
       );
       const remoteWork = approvedLeave.some((item) => isApprovedRemoteWork(item, date));
-      const paidLeaveFraction = Math.min(
-        1,
-        leavesForDay.reduce((total, leave) => {
-          const fraction = leave.isHalfDay ? 0.5 : 1;
-          const unpaid = leave.policySnapshot.specialRequest?.unpaidByDate?.find(
-            (item) => item.date === date,
-          )?.days;
-          return (
-            total +
-            Math.max(
-              0,
-              fraction -
-                (leave.policySnapshot.specialRequest
-                  ? Math.min(fraction, Math.max(0, unpaid ?? 0))
-                  : leave.policySnapshot.isPaid
-                    ? 0
-                    : fraction),
-            )
-          );
-        }, 0),
+      const holiday = publicHolidayOn(
+        holidayCalendar.data ?? [],
+        date,
+        currentUser.currentEmployee?.location,
       );
+      const paidLeaveFraction = isScheduledCreditDay(date, todayKey, workingDays, Boolean(holiday))
+        ? approvedPaidLeaveFraction(leavesForDay, date)
+        : 0;
       const dayCredit = attendanceDayCredit({
         actualWorkHours: recordedAttendanceHours(record),
         standardDailyHours: policy.standardDailyHours,

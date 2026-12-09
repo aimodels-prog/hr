@@ -67,15 +67,20 @@ test("a direct employee page does not fetch unrelated module snapshots", async (
   }
 });
 
-test("HR charts and navigation remain usable while recruitment is stalled", async ({ page }) => {
+test("HR charts and approvals stay usable while the lightweight recruitment summary is stalled", async ({
+  page,
+}) => {
   await identity(page, "HR");
   let stalled = false;
+  let loadedFullRecruitment = false;
   let release!: () => void;
   const hold = new Promise<void>((resolve) => {
     release = resolve;
   });
   await page.route("**/_serverFn/**", async (route) => {
-    if (functionName(route).includes("getRecruitmentSnapshotFn")) {
+    const name = functionName(route);
+    if (name.includes("getRecruitmentSnapshotFn")) loadedFullRecruitment = true;
+    if (name.includes("getHrRecruitmentSummaryFn")) {
       stalled = true;
       await hold;
     }
@@ -88,15 +93,14 @@ test("HR charts and navigation remain usable while recruitment is stalled", asyn
       timeout: 10000,
     });
     // Navigate within the app, keeping the in-flight recruitment request pending.
-    const nav = page.getByRole("navigation", { name: "Main navigation", exact: true });
-    await nav.getByRole("button", { name: "HR", exact: true }).click();
-    await nav.getByRole("link", { name: "HR Approvals", exact: true }).click({ timeout: 10000 });
+    await page.getByRole("link", { name: /^My approvals/ }).click({ timeout: 10000 });
     await expect(page.getByRole("heading", { name: "HR Approvals", exact: true })).toBeVisible({
       timeout: 10000,
     });
     await expect(page.getByText("Organisation data is unavailable", { exact: true })).toHaveCount(
       0,
     );
+    expect(loadedFullRecruitment).toBe(false);
   } finally {
     release();
     await page.unrouteAll({ behavior: "wait" });

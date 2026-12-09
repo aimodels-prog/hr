@@ -146,7 +146,8 @@ export class EmployeeService {
    */
   async hydrateCompatibilityCache(
     actorContext: ActorContext,
-    canCommit = () => true,
+    canCommit: () => boolean | Promise<boolean> = () => true,
+    signal?: AbortSignal,
   ): Promise<void> {
     if (typeof window === "undefined") return;
     const actorEmail =
@@ -158,13 +159,14 @@ export class EmployeeService {
         ?.workEmail;
     const { getCoreHrSnapshotFn } = await import("../server-functions/employee.server.ts");
     const snapshot = await getCoreHrSnapshotFn({
+      ...(signal ? { signal } : {}),
       data: {
         actorId: actorContext.actor.userId,
         ...(actorEmail ? { actorEmail } : {}),
         activeRole: actorContext.actor.activeRole ?? actorContext.actor.roles[0] ?? "Employee",
       },
     });
-    if (!canCommit()) return;
+    if (!(await canCommit())) return;
     const { storage } = getApplicationDataServices();
     const existingEmployees = storage.readCollection<Employee>("employees");
     const existingUsers = storage.readCollection<User>("users");

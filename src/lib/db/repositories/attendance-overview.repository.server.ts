@@ -20,7 +20,7 @@ import { recordedAttendanceHours } from "../../data/recorded-hours.ts";
 import {
   approvedLeaveFraction,
   approvedLeaveCoversDate,
-  isAbsenceLeave,
+  approvedPaidLeaveFraction,
   isApprovedRemoteWork,
   isEffectiveLeave,
   organisationDate,
@@ -290,24 +290,8 @@ export async function getTodayAttendanceOverview(
                               : hasPunch
                                 ? "Clocked in"
                                 : "Not clocked in";
-      const paidLeaveFraction = Math.min(
-        1,
-        personLeave
-          .filter((item) => isAbsenceLeave(item) && approvedLeaveCoversDate(item, date))
-          .reduce((total, leave) => {
-            const fraction = leave.isHalfDay ? 0.5 : 1;
-            const snapshot = leave.policySnapshot;
-            const specialUnpaid = snapshot?.specialRequest?.unpaidByDate?.find(
-              (item) => item.date === date,
-            )?.days;
-            const unpaid = snapshot?.specialRequest
-              ? Math.min(fraction, Math.max(0, specialUnpaid ?? 0))
-              : snapshot?.isPaid === false
-                ? fraction
-                : 0;
-            return total + Math.max(0, fraction - unpaid);
-          }, 0),
-      );
+      const paidLeaveFraction =
+        workday && !holiday ? approvedPaidLeaveFraction(personLeave, date) : 0;
       const calculatedDayCredit = attendanceDayCredit({
         actualWorkHours: recordedAttendanceHours(record),
         standardDailyHours: Number(settings.standardDailyHours),

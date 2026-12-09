@@ -1,6 +1,7 @@
 import { createServerFn } from "@tanstack/react-start";
 import { getRequestIP } from "@tanstack/start-server-core";
 import * as z from "zod";
+import { snapshotIfChanged } from "../db/snapshot-version.server.ts";
 import {
   captureAttendancePunchInDatabase,
   cancelSiteVisitInDatabase,
@@ -747,8 +748,20 @@ export const exportAttendanceRecordsFn = createServerFn({ method: "POST" })
   });
 
 export const listAttendanceFn = createServerFn({ method: "POST" })
-  .validator((input) => z.object({ actor: Actor }).strict().parse(input))
+  .validator((input) =>
+    z
+      .object({
+        actor: Actor,
+        knownVersion: z
+          .string()
+          .regex(/^[a-f0-9]{64}$/)
+          .optional(),
+      })
+      .strict()
+      .parse(input),
+  )
   .handler(async ({ data }) => {
     const v = await verify(data.actor);
-    return listAttendanceForActor(v.organisationId, v.actor);
+    const snapshot = await listAttendanceForActor(v.organisationId, v.actor);
+    return snapshotIfChanged(snapshot, data.knownVersion);
   });

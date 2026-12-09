@@ -970,9 +970,11 @@ export class TimesheetService {
         const scope = (holiday as typeof holiday & { locationId?: string }).locationId;
         return holiday.isActive && (!scope || scope === locationId);
       });
+    const calendar = new SettingsService().getAppSettingsSync();
     return timesheetAbsences({
       dates: dates.filter((date) => !employee?.startDate || date >= employee.startDate),
-      workingDays: new SettingsService().getAppSettingsSync().workingDays,
+      workingDays: calendar.workingDays,
+      through: organisationDate(new Date(), calendar.timezone),
       dailyHours: this.getSettings().standardDailyHours,
       holidays: new Set(
         dates.filter((date) =>

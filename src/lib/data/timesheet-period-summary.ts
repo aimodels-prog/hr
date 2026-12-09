@@ -34,7 +34,11 @@ export function summarizeTimesheetPeriod(
           const work = day.timesheetWorkHours;
           const paidAbsence =
             Math.max(0, day.leaveHours - (unpaidByDate.get(day.date) ?? 0)) + day.holidayHours;
-          return total + work + Math.min(paidAbsence, Math.max(0, dailyTarget - work));
+          return (
+            total +
+            work +
+            Math.min(paidAbsence, Math.max(0, Math.max(dailyTarget, paidAbsence) - work))
+          );
         }, 0),
       )
     : round(workedHours + paidLeaveHours + holidayHours);

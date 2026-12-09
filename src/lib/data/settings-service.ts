@@ -84,9 +84,16 @@ export class SettingsService {
 
     const { getAppSettingsFn } = await import("../server-functions/settings.server.ts");
     const settings = (await getAppSettingsFn({ data: {} })) as unknown as AppSettings;
-    settings.approvalRouting = parseApprovalRoutingSettings(settings.approvalRouting);
-    memoryCachedSettings = settings;
-    return settings;
+    return this.applyWorkspaceSettings(settings);
+  }
+
+  applyWorkspaceSettings(settings: AppSettings): AppSettings {
+    const hydrated = {
+      ...settings,
+      approvalRouting: parseApprovalRoutingSettings(settings.approvalRouting),
+    };
+    memoryCachedSettings = hydrated;
+    return hydrated;
   }
 
   async saveAppSettings(settings: AppSettings, context: ActorContext): Promise<AppSettings> {

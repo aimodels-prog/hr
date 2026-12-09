@@ -1,3 +1,5 @@
+import { STANDARD_WORKDAY_HOURS } from "./working-hours.ts";
+
 export type ApprovedDayInterval = { startTime: string; endTime: string };
 
 function minute(value: string): number | null {
@@ -77,10 +79,14 @@ export function attendanceDayCredit(input: {
   const officeWork = Math.max(0, recorded - awayInsideRecordedWork / 60);
   const activityHours = approvedMinutes / 60;
   const combined = officeWork + activityHours;
-  const paidLeaveHours = target * Math.max(0, Math.min(1, input.paidLeaveFraction ?? 0));
+  const paidLeaveHours =
+    STANDARD_WORKDAY_HOURS * Math.max(0, Math.min(1, input.paidLeaveFraction ?? 0));
   const completedByPolicy = approvedMinutes > 0 || Boolean(input.approvedRemoteWork);
   const workCredit = completedByPolicy ? Math.max(target - paidLeaveHours, combined) : combined;
-  const credited = Math.max(workCredit, Math.min(target, workCredit + paidLeaveHours));
+  const credited = Math.max(
+    workCredit,
+    Math.min(Math.max(target, paidLeaveHours), workCredit + paidLeaveHours),
+  );
   return {
     recordedHours: Number(recorded.toFixed(2)),
     officeWorkHours: Number(officeWork.toFixed(2)),

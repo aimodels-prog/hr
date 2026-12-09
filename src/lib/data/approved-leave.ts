@@ -1,5 +1,6 @@
 import { leaveDisplayType } from "./leave-presentation.ts";
 import type { TimesheetEntry } from "./timesheet-types.ts";
+import { STANDARD_WORKDAY_HOURS } from "./working-hours.ts";
 
 /** A requested cancellation/date change does not cancel the original approval. */
 export const EFFECTIVE_LEAVE_STATUSES = [
@@ -16,6 +17,7 @@ export interface ApprovedLeaveDates {
   endDate: string;
   isHalfDay: boolean;
   status?: string;
+  policyType?: string | null;
   policySnapshot?: {
     name?: string;
     type?: string;
@@ -97,18 +99,28 @@ export function approvedLeaveUsageSpans(
 }
 
 /** Remote work and last-working-day markers record a work arrangement, not absence. */
-export function isAbsenceLeave(leave: { policySnapshot?: unknown }): boolean {
+export function isAbsenceLeave(leave: {
+  policySnapshot?: unknown;
+  policyType?: string | null;
+}): boolean {
   const snapshot = leave.policySnapshot;
   const type =
-    snapshot && typeof snapshot === "object" && "type" in snapshot ? snapshot.type : undefined;
+    snapshot && typeof snapshot === "object" && "type" in snapshot
+      ? (snapshot.type ?? leave.policyType)
+      : leave.policyType;
   return type !== "Remote" && type !== "Resignation";
 }
 
-export function isRemoteWorkMarker(leave: { policySnapshot?: unknown }): boolean {
-  const snapshot = leave.policySnapshot;
-  return Boolean(
-    snapshot && typeof snapshot === "object" && "type" in snapshot && snapshot.type === "Remote",
-  );
+export function isRemoteWorkMarker(leave: {
+  policySnapshot?: unknown;
+  policyType?: string | null;
+}): boolean {
+  const { policySnapshot: snapshot } = leave;
+  const type =
+    snapshot && typeof snapshot === "object" && "type" in snapshot
+      ? (snapshot.type ?? leave.policyType)
+      : leave.policyType;
+  return type === "Remote";
 }
 
 export function isApprovedRemoteWork(leave: ApprovedLeaveDates, date: string): boolean {
@@ -147,6 +159,48 @@ export function organisationDate(at: Date, timezone: string): string {
   }).format(at);
 }
 
+export function isScheduledCreditDay(
+  date: string,
+  through: string,
+  workingDays: readonly number[],
+  holiday = false,
+): boolean {
+  return (
+    date <= through && !holiday && workingDays.includes(new Date(`${date}T12:00:00Z`).getUTCDay())
+  );
+}
+
+export function approvedUnpaidLeaveFraction(
+  leave: ApprovedLeaveDates,
+  date: string,
+  fraction: number,
+) {
+  const snapshot = leave.policySnapshot;
+  if (snapshot?.specialRequest) {
+    const unpaid = snapshot.specialRequest.unpaidByDate?.find((day) => day.date === date)?.days;
+    return Math.min(fraction, Math.max(0, Number(unpaid) || 0));
+  }
+  return snapshot?.isPaid === false || (snapshot?.type ?? leave.policyType) === "Unpaid"
+    ? fraction
+    : 0;
+}
+
+/** Reserve unpaid time before adding paid credit, even for overlapping historic rows. */
+export function approvedPaidLeaveFraction(
+  leaves: readonly ApprovedLeaveDates[],
+  date: string,
+): number {
+  let paid = 0;
+  let unpaid = 0;
+  for (const leave of leaves) {
+    const covered = approvedLeaveFraction([leave], date);
+    const unpaidPart = approvedUnpaidLeaveFraction(leave, date, covered);
+    paid += covered - unpaidPart;
+    unpaid += unpaidPart;
+  }
+  return Math.min(paid, Math.max(0, 1 - unpaid));
+}
+
 /** Approved absence is shown separately from worked/project hours, never as overtime. */
 export function timesheetAbsences(input: {
   dates: readonly string[];
@@ -155,6 +209,7 @@ export function timesheetAbsences(input: {
   holidays: ReadonlySet<string>;
   holidayCredits?: ReadonlyMap<string, number>;
   leave: readonly ApprovedLeaveDates[];
+  through?: string;
 }) {
   const entries = new Map<string, TimesheetEntry>();
   let expectedWorkHours = 0;
@@ -182,7 +237,7 @@ export function timesheetAbsences(input: {
       );
       const availableFraction = Math.max(0, 1 - approvedLeaveFraction(input.leave, date));
       const hours =
-        workingDay && !input.holidays.has(date)
+        workingDay && !input.holidays.has(date) && (!input.through || date <= input.through)
           ? input.dailyHours * Math.min(remoteFraction, availableFraction)
           : 0;
       entry.hours[date] = hours;
@@ -214,15 +269,10 @@ export function timesheetAbsences(input: {
       const credited = Math.min(1 - fraction, available);
       if (!credited) continue;
       fraction += credited;
+      // Future approved dates change the planned work requirement, not hours already credited.
+      if (input.through && date > input.through) continue;
       const label = leaveDisplayType(leave);
-      const specialUnpaid = leave.policySnapshot?.specialRequest?.unpaidByDate?.find(
-        (item) => item.date === date,
-      )?.days;
-      const unpaid = leave.policySnapshot?.specialRequest
-        ? Math.min(credited, Math.max(0, specialUnpaid ?? 0))
-        : leave.policySnapshot?.isPaid === false
-          ? credited
-          : 0;
+      const unpaid = approvedUnpaidLeaveFraction(leave, date, credited);
       for (const [part, isUnpaidLeave] of [
         [credited - unpaid, false],
         [unpaid, true],
@@ -241,7 +291,7 @@ export function timesheetAbsences(input: {
           isUnpaidLeave,
           notes: isUnpaidLeave ? `${label} (unpaid)` : label,
         };
-        const hours = input.dailyHours * part;
+        const hours = STANDARD_WORKDAY_HOURS * part;
         entry.hours[date] = (entry.hours[date] ?? 0) + hours;
         entry.total += hours;
         entries.set(key, entry);

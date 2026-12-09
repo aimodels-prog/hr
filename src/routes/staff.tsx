@@ -16,6 +16,7 @@ import { EmployeeService } from "@/lib/data/employee-service";
 import { type ActorContext } from "@/lib/data/types";
 import { StaffModuleLoader } from "@/lib/data/staff-module-loader";
 import { hydrateStaffModule } from "@/lib/data/staff-module-hydration";
+import { getStaffWorkspaceReferenceDataFn } from "@/lib/server-functions/master-data.server";
 import { StaffPageBoundary } from "@/components/layout/staff-data-boundary";
 import { StaffDataContext } from "@/components/layout/staff-data-context";
 import { Button } from "@/components/ui/button";
@@ -74,31 +75,45 @@ function StaffWorkspace({ actor }: { actor: ActorContext }) {
 
   useEffect(() => {
     let cancelled = false;
+    const controller = new AbortController();
     setBootstrapError(null);
-    const loader = new StaffModuleLoader((module, canCommit) =>
-      hydrateStaffModule(module, actorContext, canCommit),
+    const loader = new StaffModuleLoader((module, canCommit, signal) =>
+      hydrateStaffModule(module, actorContext, canCommit, signal),
     );
     const timeout = setTimeout(() => {
       cancelled = true;
+      controller.abort();
       setBootstrapError("The workspace took too long to load. Try again.");
     }, 20_000);
-    retryTransientFetch(async () => {
-      const [loadedSettings] = await Promise.all([
-        settingsService.getAppSettings(),
-        masterDataService.hydrateCompatibilityCache(),
-      ]);
-      if (!cancelled)
-        await employeeService.hydrateCompatibilityCache(actorContext, () => !cancelled);
-      return loadedSettings;
-    })
-      .then((loadedSettings) => {
-        if (!cancelled) {
+    const referenceData = retryTransientFetch(() =>
+      getStaffWorkspaceReferenceDataFn({ signal: controller.signal }),
+    ).then((snapshot) => {
+      if (cancelled) return undefined;
+      masterDataService.applyWorkspaceReferenceData(
+        snapshot as unknown as Parameters<MasterDataService["applyWorkspaceReferenceData"]>[0],
+      );
+      return settingsService.applyWorkspaceSettings(snapshot.settings);
+    });
+    // Fetch both startup datasets together, but map employee project IDs only after reference data is applied.
+    const employeeData = retryTransientFetch(async () => {
+      if (cancelled) return;
+      await employeeService.hydrateCompatibilityCache(
+        actorContext,
+        async () => Boolean(await referenceData) && !cancelled,
+        controller.signal,
+      );
+    });
+    Promise.all([referenceData, employeeData])
+      .then(([loadedSettings]) => {
+        if (!cancelled && loadedSettings) {
           setSettings(loadedSettings);
           setModuleLoader(loader);
         }
       })
       .catch((error: unknown) => {
         if (!cancelled) {
+          cancelled = true;
+          controller.abort();
           setBootstrapError(
             error instanceof Error ? error.message : "VIA HR could not load organisation data.",
           );
@@ -107,6 +122,7 @@ function StaffWorkspace({ actor }: { actor: ActorContext }) {
       .finally(() => clearTimeout(timeout));
     return () => {
       cancelled = true;
+      controller.abort();
       clearTimeout(timeout);
       loader.dispose();
     };

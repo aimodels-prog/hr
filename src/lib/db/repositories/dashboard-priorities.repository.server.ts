@@ -7,7 +7,6 @@ import { employeeDocuments } from "../schema/documents.ts";
 import { companyLibrary } from "../schema/company-library.ts";
 import { leaveYearForDate } from "../../data/leave-year.ts";
 import { carryExpiryDateForYear, carryPosition } from "../../data/leave-carry.ts";
-import { appSettings } from "../schema/organisation.ts";
 import {
   expiryBuckets,
   splitLeaveDays,
@@ -23,6 +22,7 @@ export async function dashboardPriorities(input: {
   yearStart: string;
   workingDays: number[];
   people: { id: string; locationId: string }[];
+  additionalSettings: Record<string, unknown>;
 }) {
   const { organisationId, scope, today, people } = input;
   const db = getDatabaseClient();
@@ -30,18 +30,15 @@ export async function dashboardPriorities(input: {
   const yearStart = `${year}-${input.yearStart}`;
   const nextYearStart = `${year + 1}-${input.yearStart}`;
   const ids = people.map((row) => row.id);
-  const [settings] = await db
-    .select({ additionalSettings: appSettings.additionalSettings })
-    .from(appSettings)
-    .where(eq(appSettings.organisationId, organisationId))
-    .limit(1);
   const expiryDate = carryExpiryDateForYear(
     {
       leaveYearStart: input.yearStart,
-      annualCarryExpiryDates: (settings?.additionalSettings["annualCarryExpiryDates"] ??
-        {}) as Record<string, string | null>,
-      annualCarryExpiryMonthDay: (settings?.additionalSettings["annualCarryExpiryMonthDay"] ??
-        null) as string | null,
+      annualCarryExpiryDates: (input.additionalSettings["annualCarryExpiryDates"] ?? {}) as Record<
+        string,
+        string | null
+      >,
+      annualCarryExpiryMonthDay: (input.additionalSettings["annualCarryExpiryMonthDay"] ?? null) as
+        string | null,
     },
     year,
   );

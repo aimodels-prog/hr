@@ -1,4 +1,5 @@
 import { useMemo, useState, type ReactNode } from "react";
+import { useQuery, type UseQueryResult } from "@tanstack/react-query";
 import { Link, useLocation, useNavigate } from "@tanstack/react-router";
 import { DashboardCharts } from "./dashboard-charts";
 import { HrSetup } from "./hr-setup";
@@ -19,7 +20,6 @@ import {
   ArrowUpRight,
 } from "lucide-react";
 import { EmployeeService } from "@/lib/data/employee-service";
-import { RecruitmentService } from "@/lib/data/recruitment-service";
 import { DocumentService } from "@/lib/data/document-service";
 import { OnboardingService } from "@/lib/data/onboarding-service";
 import { TimesheetService } from "@/lib/data/timesheet-service";
@@ -34,9 +34,8 @@ import {
 import { SettingsService } from "@/lib/data/settings-service";
 import { leaveDisplayType } from "@/lib/data/leave-presentation";
 import { TravelService } from "@/lib/data/travel-service";
-import { InterviewService } from "@/lib/data/interview-service";
-import { ScorecardService } from "@/lib/data/scorecard-service";
-import { OfferService } from "@/lib/data/offer-service";
+import type { HrRecruitmentSummary } from "@/lib/data/hr-recruitment-dashboard";
+import { getHrRecruitmentSummaryFn } from "@/lib/server-functions/hr-recruitment-dashboard.server";
 import type { Employee } from "@/lib/data/types";
 import { isCurrentWorkforceMember } from "@/components/dashboards/dashboard-data";
 import { useCurrentUser } from "@/lib/auth";
@@ -183,33 +182,48 @@ export function HrDashboard() {
 }
 
 function OrganisationHrDashboard({ toolbar }: { toolbar: ReactNode }) {
+  const user = useCurrentUser();
+  const role = user.activeRole;
+  const recruitment = useQuery({
+    queryKey: ["hr-dashboard-recruitment", user.id, user.workspaceEmail, role],
+    queryFn: () => {
+      if (role !== "HR" && role !== "Super Admin") throw new Error("HR access is required.");
+      return getHrRecruitmentSummaryFn({
+        data: {
+          actorId: user.id,
+          ...(user.workspaceEmail ? { actorEmail: user.workspaceEmail } : {}),
+          activeRole: role,
+        },
+      });
+    },
+    enabled: typeof window !== "undefined" && (role === "HR" || role === "Super Admin"),
+    staleTime: 30_000,
+  });
   return (
     <div className="flex flex-col gap-4">
       {toolbar}
       <HrAttendanceToday />
       <DashboardCharts scope="hr" />
       <StaffDataBoundary modules={DASHBOARD_MODULES.hr}>
-        <OrganisationHrDashboardDetails />
+        <OrganisationHrDashboardDetails recruitment={recruitment} />
       </StaffDataBoundary>
       <HrSetup />
     </div>
   );
 }
 
-function OrganisationHrDashboardDetails() {
+function OrganisationHrDashboardDetails({
+  recruitment,
+}: {
+  recruitment: UseQueryResult<HrRecruitmentSummary>;
+}) {
   const currentUser = useCurrentUser();
   const empService = useMemo(() => new EmployeeService(), []);
-  const recService = useMemo(() => new RecruitmentService(), []);
   const docService = useMemo(() => new DocumentService(), []);
   const obService = useMemo(() => new OnboardingService(), []);
   const tsService = useMemo(() => new TimesheetService(), []);
   const leaveService = useMemo(() => new LeaveService(), []);
   const travelService = useMemo(() => new TravelService(), []);
-  const interviewService = useMemo(() => new InterviewService(), []);
-  const scorecardService = useMemo(() => new ScorecardService(), []);
-  const offerService = useMemo(() => new OfferService(), []);
-
-  const now = useMemo(() => new Date(), []);
   const today = useMemo(() => {
     const d = new Date();
     d.setHours(0, 0, 0, 0);
@@ -228,8 +242,8 @@ function OrganisationHrDashboardDetails() {
   };
 
   // ---------- Headcount & joiner delta (real startDate comparison, no fabrication) ----------
-  const activeEmployees = allEmployees.filter((employee) =>
-    isCurrentWorkforceMember(employee, today),
+  const activeEmployeeIds = new Set(
+    allEmployees.filter((employee) => isCurrentWorkforceMember(employee, today)).map((e) => e.id),
   );
 
   const thisMonthStart = new Date(today.getFullYear(), today.getMonth(), 1);
@@ -249,52 +263,15 @@ function OrganisationHrDashboardDetails() {
   });
   const joinerDelta = thisMonthJoiners.length - lastMonthJoiners.length;
 
-  // ---------- Recruitment ----------
-  const vacancies = recService.getVacancies().filter((v) => v.status === "Open");
-  const candidates = recService.getCandidates();
-  const applicants = candidates.reduce(
-    (acc, c) =>
-      acc +
-      c.applications.filter(
-        (a) => a.status !== "Rejected" && a.status !== "Withdrawn" && a.status !== "Hired",
-      ).length,
-    0,
-  );
-  const allInterviews = interviewService.getInterviews(currentUser.getActorContext());
-  const upcomingInterviews = allInterviews
-    .filter(
-      (interview) =>
-        interview.status === "Scheduled" &&
-        interview.confirmedSlot &&
-        new Date(interview.confirmedSlot.startTime) >= now,
-    )
-    .sort(
-      (a, b) =>
-        new Date(a.confirmedSlot!.startTime).getTime() -
-        new Date(b.confirmedSlot!.startTime).getTime(),
-    );
-  const interviewsAwaitingScores = allInterviews.filter((interview) => {
-    if (!interview.templateId || ["Cancelled", "No Show"].includes(interview.status)) return false;
-    const interviewHasOccurred =
-      interview.status === "Completed" ||
-      (interview.status === "Scheduled" &&
-        interview.confirmedSlot &&
-        new Date(interview.confirmedSlot.startTime) <= now);
-    if (!interviewHasOccurred) return false;
-    return !scorecardService.calculateInterviewMetrics(interview.id, interview.panelUserIds)
-      .isComplete;
-  });
-  const allOffers = offerService.getAllOffers(currentUser.getActorContext());
-  const offersAwaitingResponse = allOffers.filter((offer) => offer.status === "Sent");
-  const activeOffers = allOffers.filter((offer) =>
-    ["Draft", "Pending Approval", "Approved", "Ready to Send", "Sent"].includes(offer.status),
-  );
+  const hiring = recruitment.data;
+  const interviewsAwaitingScores = hiring?.interviewsAwaitingScorecards ?? 0;
+  const offersAwaitingResponse = hiring?.offersAwaitingResponse ?? 0;
 
   // ---------- Documents ----------
   const allDocs = docService.getDocuments(currentUser.getActorContext());
   const relevantDocs = allDocs.filter(
     (d) =>
-      activeEmployees.some((employee) => employee.id === d.employeeId) &&
+      activeEmployeeIds.has(d.employeeId) &&
       d.expiryDate &&
       d.status !== "Replaced" &&
       d.status !== "Rejected" &&
@@ -445,24 +422,24 @@ function OrganisationHrDashboardDetails() {
     });
   }
 
-  if (interviewsAwaitingScores.length > 0) {
+  if (interviewsAwaitingScores > 0) {
     attentionItems.push({
       id: "interview-scorecards",
       severity: "warning",
       icon: ClipboardCheck,
-      title: `${interviewsAwaitingScores.length} interview${interviewsAwaitingScores.length === 1 ? "" : "s"} awaiting scorecards`,
+      title: `${interviewsAwaitingScores} interview${interviewsAwaitingScores === 1 ? "" : "s"} awaiting scorecards`,
       meta: "Hiring decisions remain incomplete until assigned panel members submit",
       actionLabel: "Review",
       actionTo: "/staff/interviews",
     });
   }
 
-  if (offersAwaitingResponse.length > 0) {
+  if (offersAwaitingResponse > 0) {
     attentionItems.push({
       id: "offers-awaiting-response",
       severity: "info",
       icon: Send,
-      title: `${offersAwaitingResponse.length} offer${offersAwaitingResponse.length === 1 ? "" : "s"} awaiting candidate response`,
+      title: `${offersAwaitingResponse} offer${offersAwaitingResponse === 1 ? "" : "s"} awaiting candidate response`,
       meta: "Monitor response deadlines and candidate decisions",
       actionLabel: "Review",
       actionTo: "/staff/offers",
@@ -600,19 +577,36 @@ function OrganisationHrDashboardDetails() {
             viewAllLabel="Open Vacancies"
             viewAllTo="/staff/vacancies"
           >
-            <div className="grid grid-cols-2 gap-3">
-              {[
-                ["Open vacancies", vacancies.length],
-                ["Active applicants", applicants],
-                ["Upcoming interviews", upcomingInterviews.length],
-                ["Active offers", activeOffers.length],
-              ].map(([label, value]) => (
-                <div key={String(label)} className="rounded-lg border bg-muted/20 p-3">
-                  <p className="text-xl font-bold tabular-nums">{value}</p>
-                  <p className="text-xs text-muted-foreground">{label}</p>
-                </div>
-              ))}
-            </div>
+            {hiring ? (
+              <div className="grid grid-cols-2 gap-3">
+                {[
+                  ["Open vacancies", hiring.openVacancies],
+                  ["Active applicants", hiring.activeApplications],
+                  ["Upcoming interviews", hiring.upcomingInterviews],
+                  ["Active offers", hiring.activeOffers],
+                ].map(([label, value]) => (
+                  <div key={String(label)} className="rounded-lg border bg-muted/20 p-3">
+                    <p className="text-xl font-bold tabular-nums">{value}</p>
+                    <p className="text-xs text-muted-foreground">{label}</p>
+                  </div>
+                ))}
+              </div>
+            ) : recruitment.isError ? (
+              <p className="text-sm text-muted-foreground" role="alert">
+                Recruitment summary unavailable.{" "}
+                <button
+                  type="button"
+                  className="font-medium text-primary underline"
+                  onClick={() => void recruitment.refetch()}
+                >
+                  Retry
+                </button>
+              </p>
+            ) : (
+              <p className="text-sm text-muted-foreground" role="status">
+                Loading recruitment summary…
+              </p>
+            )}
           </DashboardPanel>
         </div>
       </section>

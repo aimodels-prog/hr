@@ -1,5 +1,11 @@
 import { attendanceWeekStart, WEEKLY_ATTENDANCE_GOAL_HOURS } from "./weekly-goal-message.ts";
-import { approvedLeaveFraction, type ApprovedLeaveDates } from "./approved-leave.ts";
+import {
+  approvedLeaveFraction,
+  approvedPaidLeaveFraction,
+  isScheduledCreditDay,
+  type ApprovedLeaveDates,
+} from "./approved-leave.ts";
+import { STANDARD_WORKDAY_HOURS } from "./working-hours.ts";
 
 export const RECOGNITION_MINUTES = 40 * 60;
 export const RECOGNITION_MS_PER_MINUTE = 60_000;
@@ -11,14 +17,12 @@ export type RecognitionDay = {
   date: string;
   durationMs: number;
   officeDurationMs: number;
-  paidLeaveDurationMs?: number;
 };
 export type LeaderboardPersonTotal = {
   name: string;
   minutes: number;
   durationMs: number;
   isYou: boolean;
-  paidLeaveDurationMs?: number;
   profileId?: string;
 };
 export type LeaderboardEntry = LeaderboardPersonTotal & { rank: number };
@@ -89,11 +93,10 @@ export function leaderboardCoverage(
   };
 }
 
-export function recognitionWindows(today: string, weekStartDay: number) {
-  const start = attendanceWeekStart(today, weekStartDay);
+export function recognitionWindows(today: string) {
   return {
-    last: { start: shiftRecognitionDate(start, -7), end: shiftRecognitionDate(start, -1) },
-    current: { start, end: shiftRecognitionDate(start, 6) },
+    last: leaderboardWindow(shiftRecognitionDate(today, -7), "week"),
+    current: leaderboardWindow(today, "week"),
   };
 }
 
@@ -104,7 +107,7 @@ export function leaderboardWindow(
 ): LeaderboardWindow {
   switch (period) {
     case "week": {
-      // The office ranking runs Sunday to Thursday regardless of payroll or award settings.
+      // Team ranking and personal recognition use the same Sunday–Thursday office week.
       const start = attendanceWeekStart(today, 0);
       return { start, end: shiftRecognitionDate(start, 4) };
     }
@@ -150,7 +153,7 @@ export function hasVerifiedOfficeAttendance(
   );
 }
 
-type RecognitionLeave = ApprovedLeaveDates & { policyType?: string | null };
+type RecognitionLeave = ApprovedLeaveDates;
 
 function recognitionLeaveType(leave: RecognitionLeave) {
   const type = leave.policySnapshot?.type ?? leave.policyType ?? leave.policySnapshot?.name;
@@ -166,46 +169,61 @@ export function recognitionHasMaternityLeave(leave: readonly RecognitionLeave[],
   );
 }
 
-/** Only paid annual leave earns scheduled-hour recognition. Other leave is never ranked. */
+/** Paid leave belongs in personal credited totals, never in the ranking. */
 export function recognitionPaidLeaveMs(input: {
   date: string;
   through: string;
   workingDays: readonly number[];
-  dailyHours: number;
   holiday: boolean;
   leave: readonly RecognitionLeave[];
 }) {
-  if (
-    input.date > input.through ||
-    input.holiday ||
-    recognitionHasMaternityLeave(input.leave, input.date) ||
-    !Number.isFinite(input.dailyHours) ||
-    input.dailyHours <= 0 ||
-    !input.workingDays.includes(new Date(`${input.date}T12:00:00Z`).getUTCDay())
-  )
-    return 0;
-
-  let paid = 0;
-  let unpaid = 0;
-  for (const leave of input.leave) {
-    const covered = approvedLeaveFraction([leave], input.date);
-    if (covered === 0) continue;
-    const snapshot = leave.policySnapshot;
-    const unpaidForDate = snapshot?.specialRequest?.unpaidByDate?.find(
-      ({ date }) => date === input.date,
-    )?.days;
-    const unpaidFraction = snapshot?.specialRequest
-      ? Math.min(covered, Math.max(0, Number(unpaidForDate) || 0))
-      : snapshot?.isPaid === false || snapshot?.type === "Unpaid"
-        ? covered
-        : 0;
-    if (/^annual(?:\s+leave)?$/i.test(recognitionLeaveType(leave))) {
-      paid += covered - unpaidFraction;
-    }
-    unpaid += unpaidFraction;
-  }
+  if (!isScheduledCreditDay(input.date, input.through, input.workingDays, input.holiday)) return 0;
   return Math.round(
-    Math.min(paid, Math.max(0, 1 - unpaid)) * input.dailyHours * 60 * RECOGNITION_MS_PER_MINUTE,
+    approvedPaidLeaveFraction(input.leave, input.date) *
+      STANDARD_WORKDAY_HOURS *
+      60 *
+      RECOGNITION_MS_PER_MINUTE,
+  );
+}
+
+export type CreditedAttendance = {
+  workMs: number;
+  paidLeaveMs: number;
+  otherCreditMs: number;
+  totalMs: number;
+};
+
+export function creditedAttendanceDay(input: {
+  verifiedWorkMs: number;
+  approvedOffsiteWorkMs: number;
+  paidLeaveMs: number;
+  paidPersonalMs: number;
+  holidayMs: number;
+}): CreditedAttendance {
+  const target = STANDARD_WORKDAY_HOURS * 60 * RECOGNITION_MS_PER_MINUTE;
+  // Remote/travel approvals cover scheduled hours; they do not stack over clocked work.
+  const workMs = Math.max(input.verifiedWorkMs, input.approvedOffsiteWorkMs);
+  const paidLeaveMs = Math.min(input.paidLeaveMs, Math.max(0, target - workMs));
+  const otherCreditMs = Math.max(
+    Math.min(input.paidPersonalMs, Math.max(0, target - workMs - paidLeaveMs)),
+    Math.max(0, input.holidayMs - workMs - paidLeaveMs),
+  );
+  return { workMs, paidLeaveMs, otherCreditMs, totalMs: workMs + paidLeaveMs + otherCreditMs };
+}
+
+/** Full/partial programme approvals record a daily amount, not punch intervals. */
+export function approvedProgrammeDurationMs(input: {
+  eligible: boolean;
+  approvedHours: readonly number[];
+  leaveFraction: number;
+  personalMs: number;
+}): number {
+  if (!input.eligible) return 0;
+  const scheduledHours = STANDARD_WORKDAY_HOURS * Math.max(0, 1 - input.leaveFraction);
+  const programmeHours = Math.max(0, ...input.approvedHours.filter(Number.isFinite));
+  return Math.max(
+    0,
+    Math.min(scheduledHours, programmeHours) * 60 * RECOGNITION_MS_PER_MINUTE - input.personalMs,
   );
 }
 
@@ -214,40 +232,21 @@ export function rankAttendanceLeaderboard(
   people: readonly LeaderboardPerson[],
   viewer: { id: string; hr: boolean; period: LeaderboardPeriod },
 ) {
-  const weekly = viewer.period === "week";
   const totals = people.map(({ days, ...person }) => {
     const verifiedOffice = hasVerifiedOfficeAttendance(days, window);
-    const recordedLeaveDurationMs = days.reduce(
-      (sum, day) =>
-        day.date >= window.start && day.date <= window.end
-          ? sum + (day.paidLeaveDurationMs ?? 0)
-          : sum,
-      0,
-    );
-    const paidLeaveDurationMs = !weekly || verifiedOffice ? recordedLeaveDurationMs : 0;
-    // Leave can earn its own credit in longer periods, but does not unlock visit-only work.
     const verifiedWorkDurationMs = verifiedOffice
       ? recognitionTotalMs(days, window.start, window.end)
       : 0;
     return {
       ...person,
-      paidLeaveDurationMs,
-      recordedLeaveDurationMs,
-      durationMs: verifiedWorkDurationMs + paidLeaveDurationMs,
-      verifiedOffice,
+      durationMs: verifiedWorkDurationMs,
     };
   });
-  const display = ({
-    id,
-    name,
-    durationMs,
-    paidLeaveDurationMs,
-  }: (typeof totals)[number]): LeaderboardPersonTotal => ({
+  const display = ({ id, name, durationMs }: (typeof totals)[number]): LeaderboardPersonTotal => ({
     name: viewer.hr ? name : leaderboardDisplayName(name),
     durationMs,
     minutes: Math.round(durationMs / RECOGNITION_MS_PER_MINUTE),
     isYou: id === viewer.id,
-    ...(id === viewer.id && paidLeaveDurationMs > 0 ? { paidLeaveDurationMs } : {}),
     ...(viewer.hr ? { profileId: id } : {}),
   });
   const ranked = totals
@@ -255,19 +254,6 @@ export function rankAttendanceLeaderboard(
     .sort(
       (a, b) =>
         b.durationMs - a.durationMs || a.name.localeCompare(b.name) || a.id.localeCompare(b.id),
-    );
-  const unranked = totals
-    .filter(
-      ({ verifiedOffice, recordedLeaveDurationMs }) =>
-        weekly && !verifiedOffice && recordedLeaveDurationMs > 0,
-    )
-    .sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id))
-    .map((person) =>
-      display({
-        ...person,
-        durationMs: person.recordedLeaveDurationMs,
-        paidLeaveDurationMs: person.recordedLeaveDurationMs,
-      }),
     );
   let rank = 1;
   const entries = ranked.map((person, index): LeaderboardEntry => {
@@ -278,8 +264,6 @@ export function rankAttendanceLeaderboard(
     ...window,
     entries: viewer.hr ? entries : entries.filter((row) => row.rank <= 3),
     own: entries.find((row) => row.isYou) ?? null,
-    ownUnranked: unranked.find((row) => row.isYou) ?? null,
-    unranked: unranked.filter((row) => !row.isYou),
   };
 }
 

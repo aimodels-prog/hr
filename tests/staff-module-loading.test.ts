@@ -76,7 +76,10 @@ test("staff routes load their own modules, not the entire organisation", () => {
       ["payroll", "recruitment"].includes(module),
     ),
   );
-  assert.ok(!DASHBOARD_MODULES.hr.some((module: string) => module === "payroll"));
+  assert.ok(
+    !DASHBOARD_MODULES.hr.some((module: string) => ["payroll", "recruitment"].includes(module)),
+  );
+  assert.deepEqual(staffPageModules("/staff/candidates", "", "", "HR"), ["recruitment"]);
 });
 
 test("concurrent consumers share one load and ready modules are reused", async () => {
@@ -120,12 +123,15 @@ test("dependent recruitment mapping waits for vacancies without occupying a load
   loader.dispose();
 });
 
-test("attendance loads approved leave before deriving absence, including direct page entry", async () => {
+test("the staff attendance cache waits for leave, but the HR roster queries only its selected day's leave", async () => {
   assert.deepEqual(staffPageModules("/staff/me/attendance", "", "", "Employee"), [
     "attendance",
     "leave",
   ]);
-  assert.deepEqual(staffPageModules("/staff/attendance", "", "", "HR"), ["attendance", "leave"]);
+  assert.deepEqual(staffPageModules("/staff/attendance", "", "", "HR"), [
+    "attendanceAdministration",
+  ]);
+  assert.deepEqual(staffPageModules("/staff/attendance", "", "", "Employee"), []);
   const started: StaffModule[] = [];
   const loader = new StaffModuleLoader(
     async (module) => {
@@ -134,8 +140,10 @@ test("attendance loads approved leave before deriving absence, including direct 
     1000,
     1,
   );
+  await loader.ensure(["attendanceAdministration"]);
+  assert.deepEqual(started, ["attendanceAdministration"]);
   await loader.ensure(["attendance"]);
-  assert.deepEqual(started, ["leave", "attendance"]);
+  assert.deepEqual(started, ["attendanceAdministration", "leave", "attendance"]);
   loader.dispose();
 });
 
@@ -201,9 +209,11 @@ test("timeout frees the queue and late responses cannot overwrite a successful r
   const delayed = deferred();
   const commits: string[] = [];
   let attempts = 0;
+  let firstLeaveSignal: AbortSignal | undefined;
   const loader = new StaffModuleLoader(
-    async (module, canCommit) => {
+    async (module, canCommit, signal) => {
       if (module === "leave" && ++attempts === 1) {
+        firstLeaveSignal = signal;
         await delayed.promise;
         if (canCommit()) commits.push("stale leave");
       } else if (canCommit()) commits.push(module);
@@ -214,6 +224,7 @@ test("timeout frees the queue and late responses cannot overwrite a successful r
   const stalled = assert.rejects(loader.ensure(["leave"]), /too long/);
   const other = loader.ensure(["travel"]);
   await Promise.all([stalled, other]);
+  assert.equal(firstLeaveSignal?.aborted, true);
   await loader.retry(["leave"]);
   delayed.resolve();
   await tick();
@@ -226,9 +237,11 @@ test("switching roles invalidates in-flight writes and cancels queued work", asy
   const delayed = deferred();
   const started: StaffModule[] = [];
   let commits = 0;
+  let activeSignal: AbortSignal | undefined;
   const loader = new StaffModuleLoader(
-    async (module, canCommit) => {
+    async (module, canCommit, signal) => {
       started.push(module);
+      activeSignal = signal;
       await delayed.promise;
       if (canCommit()) commits++;
     },
@@ -240,6 +253,7 @@ test("switching roles invalidates in-flight writes and cancels queued work", asy
   await tick();
   loader.dispose();
   await Promise.all([first, queued]);
+  assert.equal(activeSignal?.aborted, true);
   delayed.resolve();
   await tick();
   assert.deepEqual(started, ["leave"]);

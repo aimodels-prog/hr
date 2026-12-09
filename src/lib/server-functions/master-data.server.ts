@@ -25,6 +25,7 @@ import {
   updateProject,
 } from "../db/repositories/master-data.repository.server.ts";
 import { auditEvents } from "../db/schema/system.ts";
+import { getAppSettings } from "../db/repositories/settings.repository.server.ts";
 import {
   resolveDefaultOrganisationId,
   resolveOrganisationIdForActor,
@@ -126,6 +127,24 @@ export const listMasterDataFn = createServerFn({ method: "GET" })
     const orgId = await resolveDefaultOrganisationId();
     return listCollection(orgId, data.collection, data.includeArchived);
   });
+
+/** Batch the same organisation-scoped reads used during every staff workspace startup. */
+export const getStaffWorkspaceReferenceDataFn = createServerFn({ method: "GET" }).handler(
+  async () => {
+    const orgId = await resolveDefaultOrganisationId();
+    const [settings, collections, projects] = await Promise.all([
+      getAppSettings(orgId),
+      Promise.all(
+        MasterDataCollectionEnum.options.map(async (collection) => ({
+          collection,
+          records: await listCollection(orgId, collection, true),
+        })),
+      ),
+      listProjects(orgId, true),
+    ]);
+    return { settings, collections, projects };
+  },
+);
 
 export const createMasterDataFn = createServerFn({ method: "POST" })
   .validator(

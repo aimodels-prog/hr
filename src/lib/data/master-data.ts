@@ -117,6 +117,15 @@ export class MasterDataService {
     ]);
   }
 
+  applyWorkspaceReferenceData(snapshot: {
+    collections: readonly { collection: MasterDataCollection; records: MasterRecord[] }[];
+    projects: Project[];
+  }): void {
+    for (const { collection, records } of snapshot.collections)
+      replaceCompatibilityCache(collection, records);
+    replaceCompatibilityCache("projects", snapshot.projects);
+  }
+
   async create(
     collection: MasterDataCollection,
     input: NewRecord<MasterRecord>,
