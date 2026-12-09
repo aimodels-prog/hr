@@ -415,12 +415,9 @@ export async function getWeeklyRecognition(
       )
         continue;
       const absence = leaveFor(date);
-      if (
-        outsideFor(date) ||
-        absence.some(isRemoteWorkMarker) ||
-        recognitionHasMaternityLeave(absence, date)
-      )
-        continue;
+      if (recognitionHasMaternityLeave(absence, date)) continue;
+      const awayFromOffice = outsideFor(date) || absence.some(isRemoteWorkMarker);
+      if (awayFromOffice && (viewer.scope === "self" || viewer.period === "week")) continue;
       const holidaysForDay = holidaysByDate.get(date);
       const paidLeaveDurationMs =
         viewer.scope === "team" && absence.length
@@ -435,8 +432,8 @@ export async function getWeeklyRecognition(
               leave: absence,
             })
           : 0;
-      if (approvedLeaveFraction(absence, date) >= 1) {
-        // A full leave day is credited as leave only, even if a stray punch exists.
+      if (awayFromOffice || approvedLeaveFraction(absence, date) >= 1) {
+        // Approved annual leave can be credited separately from excluded work or stray punches.
         if (paidLeaveDurationMs > 0)
           days.push({ date, durationMs: 0, officeDurationMs: 0, paidLeaveDurationMs });
         continue;

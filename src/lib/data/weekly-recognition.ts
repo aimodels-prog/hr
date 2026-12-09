@@ -74,7 +74,7 @@ export function readLeaderboardStartDate(additional: Record<string, unknown> | u
     : undefined;
 }
 
-/** Show only comparable dates, and read the full workweeks behind the selected period. */
+/** Show only comparable dates and never read beyond today. */
 export function leaderboardCoverage(
   requested: LeaderboardWindow,
   today: string,
@@ -83,13 +83,9 @@ export function leaderboardCoverage(
   const through = requested.end < today ? requested.end : today;
   if (startsOn && startsOn > through) return { window: requested, evidence: null };
   const start = startsOn && startsOn > requested.start ? startsOn : requested.start;
-  const weekStart = attendanceWeekStart(start, 0);
-  const weekEnd = shiftRecognitionDate(attendanceWeekStart(through, 0), 4);
-  const evidenceStart = startsOn && startsOn > weekStart ? startsOn : weekStart;
-  const evidenceEnd = weekEnd < today ? weekEnd : today;
   return {
     window: { start, end: requested.end },
-    evidence: { start: evidenceStart, end: evidenceEnd > through ? evidenceEnd : through },
+    evidence: { start, end: through },
   };
 }
 
@@ -216,30 +212,29 @@ export function recognitionPaidLeaveMs(input: {
 export function rankAttendanceLeaderboard(
   window: LeaderboardWindow,
   people: readonly LeaderboardPerson[],
-  viewer: { id: string; hr: boolean },
+  viewer: { id: string; hr: boolean; period: LeaderboardPeriod },
 ) {
+  const weekly = viewer.period === "week";
   const totals = people.map(({ days, ...person }) => {
-    const weeksWithOffice = new Set<string>();
-    for (const day of days) {
-      if (day.officeDurationMs <= 0) continue;
-      const sunday = attendanceWeekStart(day.date, 0);
-      if (day.date <= shiftRecognitionDate(sunday, 4)) weeksWithOffice.add(sunday);
-    }
-    let paidLeaveDurationMs = 0;
-    let recordedLeaveDurationMs = 0;
-    for (const day of days) {
-      if (day.date < window.start || day.date > window.end || !day.paidLeaveDurationMs) continue;
-      recordedLeaveDurationMs += day.paidLeaveDurationMs;
-      const sunday = attendanceWeekStart(day.date, 0);
-      if (day.date <= shiftRecognitionDate(sunday, 4) && weeksWithOffice.has(sunday))
-        paidLeaveDurationMs += day.paidLeaveDurationMs;
-    }
+    const verifiedOffice = hasVerifiedOfficeAttendance(days, window);
+    const recordedLeaveDurationMs = days.reduce(
+      (sum, day) =>
+        day.date >= window.start && day.date <= window.end
+          ? sum + (day.paidLeaveDurationMs ?? 0)
+          : sum,
+      0,
+    );
+    const paidLeaveDurationMs = !weekly || verifiedOffice ? recordedLeaveDurationMs : 0;
+    // Leave can earn its own credit in longer periods, but does not unlock visit-only work.
+    const verifiedWorkDurationMs = verifiedOffice
+      ? recognitionTotalMs(days, window.start, window.end)
+      : 0;
     return {
       ...person,
       paidLeaveDurationMs,
       recordedLeaveDurationMs,
-      durationMs: recognitionTotalMs(days, window.start, window.end) + paidLeaveDurationMs,
-      verifiedOffice: hasVerifiedOfficeAttendance(days, window),
+      durationMs: verifiedWorkDurationMs + paidLeaveDurationMs,
+      verifiedOffice,
     };
   });
   const display = ({
@@ -256,7 +251,7 @@ export function rankAttendanceLeaderboard(
     ...(viewer.hr ? { profileId: id } : {}),
   });
   const ranked = totals
-    .filter(({ verifiedOffice, durationMs }) => verifiedOffice && durationMs > 0)
+    .filter(({ durationMs }) => durationMs > 0)
     .sort(
       (a, b) =>
         b.durationMs - a.durationMs || a.name.localeCompare(b.name) || a.id.localeCompare(b.id),
@@ -264,7 +259,7 @@ export function rankAttendanceLeaderboard(
   const unranked = totals
     .filter(
       ({ verifiedOffice, recordedLeaveDurationMs }) =>
-        !verifiedOffice && recordedLeaveDurationMs > 0,
+        weekly && !verifiedOffice && recordedLeaveDurationMs > 0,
     )
     .sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id))
     .map((person) =>

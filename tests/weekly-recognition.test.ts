@@ -102,7 +102,7 @@ test("VIA's November coverage excludes earlier rankings and only reads worked da
     leaderboardCoverage(leaderboardWindow(today, "month", "2026-11"), today, startsOn),
     {
       window: { start: "2026-11-01", end: "2026-11-30" },
-      evidence: { start: "2026-11-01", end: "2026-12-03" },
+      evidence: { start: "2026-11-01", end: "2026-11-30" },
     },
   );
 });
@@ -123,6 +123,7 @@ test("the weekly ranking omits the previous week and Friday or Saturday hours", 
   const result = rankAttendanceLeaderboard(leaderboardWindow(today, "week"), [person], {
     id: person.id,
     hr: false,
+    period: "week",
   });
   assert.equal(result.own?.minutes, 512);
 });
@@ -225,7 +226,7 @@ test("annual leave counts only for approved scheduled days, without holiday or d
   );
 });
 
-test("paid leave adds to worked hours; leave alone is credited but not ranked", () => {
+test("annual leave alone ranks in longer periods, but not in the weekly ranking", () => {
   const date = "2026-12-02";
   const paid = { ...day(date, 0), paidLeaveDurationMs: ms(540) };
   const half = { ...day(date, ms(270)), paidLeaveDurationMs: ms(270) };
@@ -239,18 +240,30 @@ test("paid leave adds to worked hours; leave alone is credited but not ranked", 
     const result = rankAttendanceLeaderboard(leaderboardWindow(date, period), people, {
       id: "leave",
       hr: false,
+      period,
     });
     assert.deepEqual(
       result.entries.map(({ rank, minutes }) => [rank, minutes]),
-      [
-        [1, 540],
-        [2, 539],
-      ],
+      period === "week"
+        ? [
+            [1, 540],
+            [2, 539],
+          ]
+        : [
+            [1, 540],
+            [1, 540],
+            [3, 539],
+          ],
     );
-    assert.equal(result.own, null);
-    assert.equal(result.ownUnranked?.paidLeaveDurationMs, ms(540));
-    assert.equal(result.ownUnranked?.durationMs, ms(540));
-    assert.equal("rank" in result.ownUnranked!, false);
+    if (period === "week") {
+      assert.equal(result.own, null);
+      assert.equal(result.ownUnranked?.paidLeaveDurationMs, ms(540));
+      assert.equal(result.ownUnranked?.durationMs, ms(540));
+      assert.equal("rank" in result.ownUnranked!, false);
+    } else {
+      assert.equal(result.own?.paidLeaveDurationMs, ms(540));
+      assert.equal(result.ownUnranked, null);
+    }
     assert.equal(
       result.entries.find(({ name }) => name === "B H.")?.paidLeaveDurationMs,
       undefined,
@@ -258,10 +271,11 @@ test("paid leave adds to worked hours; leave alone is credited but not ranked", 
     const worked = rankAttendanceLeaderboard(leaderboardWindow(date, period), people, {
       id: "half",
       hr: false,
+      period,
     });
     assert.equal(worked.own?.rank, 1);
     assert.equal(worked.own?.paidLeaveDurationMs, ms(270));
-    assert.equal(worked.unranked[0]?.name, "A L.");
+    assert.equal(worked.unranked[0]?.name, period === "week" ? "A L." : undefined);
     assert.equal(worked.unranked[0]?.paidLeaveDurationMs, undefined);
   }
 });
@@ -297,7 +311,7 @@ test("approved maternity days contribute no ranking credit, even for a half-day 
   assert.equal(recognitionPaidLeaveMs({ ...daily, leave: [annual] }), ms(540));
 });
 
-test("monthly and yearly rankings never add leave from a week without verified office attendance", () => {
+test("monthly and yearly rankings count full weeks of annual leave, but still exclude dates before November", () => {
   const today = "2026-12-08";
   const leave = (date: string) => ({ ...day(date, 0), paidLeaveDurationMs: ms(540) });
   const person = {
@@ -317,14 +331,20 @@ test("monthly and yearly rankings never add leave from a week without verified o
   for (const period of ["month", "year"] as const) {
     const requested = leaderboardWindow(today, period, period === "month" ? "2026-11" : undefined);
     const { window } = leaderboardCoverage(requested, today, "2026-11-01");
-    const result = rankAttendanceLeaderboard(window, [person], { id: person.id, hr: true });
-    // Approved visits and actual weekend work count as work, but neither qualifies a leave week.
-    assert.equal(result.own?.minutes, 480 + 120 + 60 + 540 + 540);
-    assert.equal(result.own?.paidLeaveDurationMs, ms(540));
+    const result = rankAttendanceLeaderboard(window, [person], { id: person.id, hr: true, period });
+    assert.equal(result.own?.minutes, 480 + 120 + 60 + 540 + 3 * 540);
+    assert.equal(result.own?.paidLeaveDurationMs, ms(3 * 540));
   }
+  const fullLeaveWeek = rankAttendanceLeaderboard(
+    leaderboardWindow("2026-11-25", "week"),
+    [person],
+    { id: person.id, hr: true, period: "week" },
+  );
+  assert.equal(fullLeaveWeek.own, null);
+  assert.equal(fullLeaveWeek.ownUnranked?.minutes, 540);
 });
 
-test("a worked day across a month boundary can qualify leave without adding out-of-month work", () => {
+test("monthly leave does not depend on, or include, work from an adjacent month", () => {
   const person = {
     id: "staff",
     name: "Month boundary",
@@ -337,9 +357,30 @@ test("a worked day across a month boundary can qualify leave without adding out-
   const result = rankAttendanceLeaderboard(leaderboardWindow("2026-12-08", "month"), [person], {
     id: person.id,
     hr: true,
+    period: "month",
   });
   assert.equal(result.own?.minutes, 510 + 540);
   assert.equal(result.own?.paidLeaveDurationMs, ms(540));
+});
+
+test("annual credit does not unlock visit-only work when there is no office attendance", () => {
+  const weekend = "2026-12-05";
+  const person = {
+    id: "staff",
+    name: "Annual and a visit",
+    days: [
+      day("2026-12-01", ms(210), 0),
+      { ...day("2026-12-02", 0), paidLeaveDurationMs: ms(540) },
+    ],
+  };
+  for (const period of ["week", "month", "year"] as const) {
+    const result = rankAttendanceLeaderboard(leaderboardWindow(weekend, period), [person], {
+      id: person.id,
+      hr: true,
+      period,
+    });
+    assert.equal(result.own?.minutes ?? 0, period === "week" ? 0 : 540);
+  }
 });
 
 test("staff see joint leaders, their own rank, and no peer profile identifiers", () => {
@@ -357,7 +398,7 @@ test("staff see joint leaders, their own rank, and no peer profile identifiers",
     person("x", "Private low position", 1),
     person("v", "Visit only", 3000, 0),
   ];
-  const result = rankAttendanceLeaderboard(window, people, { id: "p", hr: false });
+  const result = rankAttendanceLeaderboard(window, people, { id: "p", hr: false, period: "week" });
   assert.deepEqual(
     result.entries.map(({ name, rank }) => [name, rank]),
     [
@@ -372,11 +413,18 @@ test("staff see joint leaders, their own rank, and no peer profile identifiers",
     false,
   );
   assert.equal(
-    rankAttendanceLeaderboard(window, people, { id: "p", hr: true }).entries[0]?.profileId,
+    rankAttendanceLeaderboard(window, people, { id: "p", hr: true, period: "week" }).entries[0]
+      ?.profileId,
     "a",
   );
-  assert.deepEqual(rankAttendanceLeaderboard(window, [], { id: "p", hr: false }).entries, []);
-  assert.equal(rankAttendanceLeaderboard(window, people, { id: "v", hr: false }).own, null);
+  assert.deepEqual(
+    rankAttendanceLeaderboard(window, [], { id: "p", hr: false, period: "week" }).entries,
+    [],
+  );
+  assert.equal(
+    rankAttendanceLeaderboard(window, people, { id: "v", hr: false, period: "week" }).own,
+    null,
+  );
 });
 
 test("overlapping visits and punches count once, with no personal or unfinished hours", () => {
@@ -458,7 +506,7 @@ test("a shorter total cannot tie just because it rounds to the same minute", () 
       { id: "z", name: "Zoe", days: [day(week.start, ms(500) + 12_430)] },
       { id: "j", name: "Jo", days: [day(week.start, ms(500) + 12_430)] },
     ],
-    { id: "a", hr: false },
+    { id: "a", hr: false, period: "week" },
   );
   assert.deepEqual(
     leaders.entries.map(({ name, rank, minutes }) => [name, rank, minutes]),
