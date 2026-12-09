@@ -440,7 +440,8 @@ test("attendance leaderboard counts office and visits, hides away staff, and res
       }
     }
     const [annual] =
-      await sql`SELECT id FROM leave_policies WHERE organisation_id=${organisationId!} ORDER BY id LIMIT 1`;
+      await sql`SELECT id FROM leave_policies WHERE organisation_id=${organisationId!} AND type='Annual' AND is_paid AND archived_at IS NULL ORDER BY id LIMIT 1`;
+    expect(annual, "the synthetic leave must use an annual leave policy").toBeDefined();
     await sql`INSERT INTO leave_requests (id,organisation_id,employee_id,policy_id,start_date,end_date,working_days_requested,reason,status,policy_snapshot,created_by,updated_by)
       VALUES (${leaveId},${organisationId!},${onLeave.id},${annual!.id},${current.start},${today},1,'Private leave fixture','Approved','{}',${onLeave.user_id},${onLeave.user_id})`;
     await sql`INSERT INTO travel_requests (id,organisation_id,employee_id,purpose,destination,start_date,end_date,total_estimate,currency,status,created_by,updated_by)
