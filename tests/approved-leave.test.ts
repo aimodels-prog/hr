@@ -157,7 +157,7 @@ test("timesheets fill leave and half days without converting them into work or d
     leave: [leave, { ...leave, startDate: "2026-10-13", endDate: "2026-10-13", isHalfDay: true }],
   });
   assert.equal(result.expectedWorkHours, 4);
-  assert.equal(result.entries.find((entry) => entry.isLeave)!.total, 20);
+  assert.equal(result.entries.find((entry) => entry.isLeave)!.total, 22.5);
   assert.equal(result.entries.find((entry) => entry.isHoliday)!.total, 8);
   assert.equal(result.entries.find((entry) => entry.isLeave)!.notes, "Annual Leave");
   assert.equal(result.entries.find((entry) => entry.isLeave)!.hours["2026-10-10"], undefined);
@@ -231,9 +231,9 @@ test("historical leave keeps each recorded type and half-day while remote work s
   assert.deepEqual(
     result.entries.filter((entry) => entry.isLeave).map((entry) => [entry.notes, entry.total]),
     [
-      ["Annual Leave", 8],
-      ["Sick Leave", 8],
-      ["Half-day Leave", 4],
+      ["Annual Leave", 9],
+      ["Sick Leave", 9],
+      ["Half-day Leave", 4.5],
     ],
   );
   assert.equal(result.entries.find((entry) => entry.isRemoteWork)?.hours["2026-10-21"], 8);
@@ -264,7 +264,7 @@ test("remote work and paid leave on the same date share one daily target", () =>
   const result = timesheetAbsences({
     dates: ["2026-10-08"],
     workingDays: [4],
-    dailyHours: 8,
+    dailyHours: 9,
     holidays: new Set(),
     leave: [
       { ...leave, startDate: "2026-10-08", endDate: "2026-10-08", isHalfDay: true },
@@ -276,9 +276,9 @@ test("remote work and paid leave on the same date share one daily target", () =>
       },
     ],
   });
-  assert.equal(result.entries.find((entry) => entry.isRemoteWork)?.hours["2026-10-08"], 4);
-  assert.equal(result.entries.find((entry) => entry.isLeave)?.hours["2026-10-08"], 4);
-  assert.equal(result.expectedWorkHours, 4);
+  assert.equal(result.entries.find((entry) => entry.isRemoteWork)?.hours["2026-10-08"], 4.5);
+  assert.equal(result.entries.find((entry) => entry.isLeave)?.hours["2026-10-08"], 4.5);
+  assert.equal(result.expectedWorkHours, 4.5);
 });
 
 test("unpaid leave covers the day without creating paid leave credit", () => {
@@ -291,7 +291,7 @@ test("unpaid leave covers the day without creating paid leave credit", () => {
   });
   assert.equal(result.expectedWorkHours, 0);
   assert.equal(result.entries.length, 1);
-  assert.equal(result.entries[0]?.total, 8);
+  assert.equal(result.entries[0]?.total, 9);
   assert.equal(result.entries[0]?.isUnpaidLeave, true);
 });
 
@@ -313,6 +313,6 @@ test("HR special-leave pay choice splits a day into paid and unpaid credit", () 
     ],
   });
   assert.equal(result.expectedWorkHours, 0);
-  assert.equal(result.entries.find((entry) => !entry.isUnpaidLeave)?.total, 4);
-  assert.equal(result.entries.find((entry) => entry.isUnpaidLeave)?.total, 4);
+  assert.equal(result.entries.find((entry) => !entry.isUnpaidLeave)?.total, 4.5);
+  assert.equal(result.entries.find((entry) => entry.isUnpaidLeave)?.total, 4.5);
 });
